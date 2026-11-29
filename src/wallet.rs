@@ -20,7 +20,7 @@ impl Wallet {
     ) -> Result<Self, WalletError> {
         std::fs::create_dir_all(data_dir)
             .map_err(|error| WalletError::Client(error.to_string()))?;
-        secure_dir(data_dir);
+        secure_dir(data_dir)?;
         let uri = parse_indexer(indexer)?;
         let mut grpc = GrpcIndexer::new(uri.clone())
             .await
@@ -128,13 +128,16 @@ fn parse_indexer(indexer: &str) -> Result<Uri, WalletError> {
 }
 
 #[cfg(unix)]
-fn secure_dir(path: &Path) {
+fn secure_dir(path: &Path) -> Result<(), WalletError> {
     use std::os::unix::fs::PermissionsExt;
-    let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700));
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700))
+        .map_err(|error| WalletError::Client(error.to_string()))
 }
 
 #[cfg(not(unix))]
-fn secure_dir(_: &Path) {}
+fn secure_dir(_: &Path) -> Result<(), WalletError> {
+    Ok(())
+}
 
 #[cfg(unix)]
 fn secure_wallet(path: &Path) -> Result<(), WalletError> {
