@@ -1,0 +1,183 @@
+use http::Uri;
+use std::num::NonZeroU32;
+use std::path::Path;
+use zingolib::config::{ChainType, ClientConfig, WalletConfig};
+use zingolib::lightclient::LightClient;
+use zingolib::netutils::time::DEFAULT_REQUEST_TIMEOUT;
+use zingolib::netutils::{GrpcIndexer, Indexer};
+use zingolib::wallet::WalletSettings;
+use zip32::AccountId;
+
+pub struct Wallet {
+    client: LightClient,
+}
+
+impl Wallet {
+    pub async fn create(
+        data_dir: &Path,
+        indexer: &str,
+        chain: ChainType,
+    ) -> Result<Self, WalletError> {
+        std::fs::create_dir_all(data_dir)
+            .map_err(|error| WalletError::Client(error.to_string()))?;
+        secure_dir(data_dir)?;
+        let uri = parse_indexer(indexer)?;
+        let mut grpc = GrpcIndexer::new(uri.clone())
+            .await
+            .map_err(|error| WalletError::Indexer(error.to_string()))?;
+        let tip = grpc
+            .get_latest_block(DEFAULT_REQUEST_TIMEOUT)
+            .await
+            .map_err(|error| WalletError::Indexer(error.to_string()))?
+            .height as u32;
+        let config = ClientConfig::builder()
+            .set_chain_type(chain)
+            .set_wallet_dir(data_dir.to_path_buf())
+            .set_indexer_uri(uri)
+            .set_wallet_config(WalletConfig::NewSeed {
+                no_of_accounts: NonZeroU32::new(1).expect("1 is non-zero"),
+                chain_height: tip,
+                wallet_settings: WalletSettings::default(),
+            })
+            .build()
+            .map_err(|error| WalletError::Config(error.to_string()))?;
+        let mut client = LightClient::new(config, false)
+            .await
+            .map_err(|error| WalletError::Client(error.to_string()))?;
+        client
+            .flush()
+            .await
+            .map_err(|error| WalletError::Client(error.to_string()))?;
+        secure_wallet(&client.wallet_path())?;
+        Ok(Self { client })
+    }
+
+    pub async fn open(
+        data_dir: &Path,
+        indexer: &str,
+        chain: ChainType,
+    ) -> Result<Self, WalletError> {
+        let uri = parse_indexer(indexer)?;
+        let config = ClientConfig::builder()
+            .set_chain_type(chain)
+            .set_wallet_dir(data_dir.to_path_buf())
+            .set_indexer_uri(uri)
+            .set_wallet_config(WalletConfig::Read)
+            .build()
+            .map_err(|error| WalletError::Config(error.to_string()))?;
+        let client = LightClient::new(config, false)
+            .await
+            .map_err(|error| WalletError::Client(error.to_string()))?;
+        Ok(Self { client })
+    }
+
+    pub async fn open_offline(data_dir: &Path, chain: ChainType) -> Result<Self, WalletError> {
+        let config = ClientConfig::builder()
+            .set_chain_type(chain)
+            .set_wallet_dir(data_dir.to_path_buf())
+            .set_wallet_config(WalletConfig::Read)
+            .build()
+            .map_err(|error| WalletError::Config(error.to_string()))?;
+        let client = LightClient::new(config, false)
+            .await
+            .map_err(|error| WalletError::Client(error.to_string()))?;
+        Ok(Self { client })
+    }
+
+    pub async fn address(&self) -> Result<String, WalletError> {
+        let addresses = self.client.unified_addresses_json().await;
+        addresses
+            .members()
+            .next()
+            .and_then(|entry| entry["encoded_address"].as_str())
+            .map(str::to_string)
+            .ok_or(WalletError::NoAddress)
+    }
+
+    pub async fn sync(&mut self) -> Result<(), WalletError> {
+        self.client
+            .sync_to_tip_and_await()
+            .await
+            .map_err(|error| WalletError::Sync(error.to_string()))?;
+        self.client
+            .flush()
+            .await
+            .map_err(|error| WalletError::Sync(error.to_string()))?;
+        secure_wallet(&self.client.wallet_path())?;
+        Ok(())
+    }
+
+    pub async fn shielded_balance_zat(&self) -> Result<u64, WalletError> {
+        let balance = self
+            .client
+            .account_balance(AccountId::ZERO)
+            .await
+            .map_err(|error| WalletError::Balance(error.to_string()))?;
+        let total = [
+            balance.total_ironwood_balance,
+            balance.total_orchard_balance,
+            balance.total_sapling_balance,
+        ]
+        .into_iter()
+        .flatten()
+        .map(|value| value.into_u64())
+        .sum();
+        Ok(total)
+    }
+
+    pub async fn seed_phrase(&self) -> Result<String, WalletError> {
+        self.client
+            .recovery_info()
+            .await
+            .map(|info| info.seed_phrase)
+            .ok_or(WalletError::NoSeed)
+    }
+}
+
+fn parse_indexer(indexer: &str) -> Result<Uri, WalletError> {
+    indexer
+        .parse::<Uri>()
+        .map_err(|error| WalletError::Indexer(error.to_string()))
+}
+
+#[cfg(unix)]
+fn secure_dir(path: &Path) -> Result<(), WalletError> {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700))
+        .map_err(|error| WalletError::Client(error.to_string()))
+}
+
+#[cfg(not(unix))]
+fn secure_dir(_: &Path) -> Result<(), WalletError> {
+    Ok(())
+}
+
+#[cfg(unix)]
+fn secure_wallet(path: &Path) -> Result<(), WalletError> {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))
+        .map_err(|error| WalletError::Client(error.to_string()))
+}
+
+#[cfg(not(unix))]
+fn secure_wallet(_: &Path) -> Result<(), WalletError> {
+    Ok(())
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum WalletError {
+    #[error("indexer failed: {0}")]
+    Indexer(String),
+    #[error("wallet config failed: {0}")]
+    Config(String),
+    #[error("wallet failed: {0}")]
+    Client(String),
+    #[error("wallet has no unified address")]
+    NoAddress,
+    #[error("wallet has no seed phrase")]
+    NoSeed,
+    #[error("sync failed: {0}")]
+    Sync(String),
+    #[error("balance failed: {0}")]
+    Balance(String),
+}

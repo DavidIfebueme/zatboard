@@ -1,6 +1,230 @@
-fn main() {
-    eprintln!("ZatBoard coordinator");
-    eprintln!("Usage: zatboard-coordinator <command>");
-    eprintln!("This build is the v0.2 scaffold. Commands are not implemented yet.");
-    std::process::exit(1);
+use std::collections::BTreeMap;
+use std::env;
+use std::fs;
+use std::path::{Path, PathBuf};
+use zatboard::config::CoordinatorConfig;
+use zatboard::wallet::Wallet;
+use zingolib::config::{ChainType, DEFAULT_WALLET_NAME};
+
+#[tokio::main]
+async fn main() {
+    if let Err(error) = run().await {
+        eprintln!("{error}");
+        std::process::exit(1);
+    }
+}
+
+async fn run() -> Result<(), String> {
+    let args: Vec<String> = env::args().skip(1).collect();
+    match args.first().map(String::as_str).unwrap_or("help") {
+        "init" => init(&args[1..]).await,
+        "address" => address(&args[1..]).await,
+        "balance" => balance(&args[1..]).await,
+        "sync" => sync(&args[1..]).await,
+        "seed" => seed(&args[1..]).await,
+        "help" | "--help" | "-h" => {
+            usage();
+            Ok(())
+        }
+        other => Err(format!("unknown command: {other}")),
+    }
+}
+
+async fn init(args: &[String]) -> Result<(), String> {
+    let flags = flags(args, &["--data-dir", "--indexer", "--chain", "--config"])?;
+    let data_dir = flags
+        .get("--data-dir")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("./coordinator_data"));
+    let data_dir = std::path::absolute(&data_dir)
+        .map_err(|error| format!("failed to resolve data directory: {error}"))?;
+    let indexer = flags
+        .get("--indexer")
+        .cloned()
+        .unwrap_or_else(|| "https://testnet.zec.rocks:443".to_string());
+    let chain_name = flags
+        .get("--chain")
+        .cloned()
+        .unwrap_or_else(|| "testnet".to_string());
+    let chain = ChainType::try_from(chain_name.as_str())
+        .map_err(|_| format!("invalid chain: {chain_name}"))?;
+    let config_path = config_path(&flags);
+    if config_path.exists() {
+        return Err(format!("config already exists: {}", config_path.display()));
+    }
+    fs::create_dir_all(&data_dir)
+        .map_err(|error| format!("failed to create data directory: {error}"))?;
+    let wallet = if data_dir.join(DEFAULT_WALLET_NAME).exists() {
+        Wallet::open_offline(&data_dir, chain)
+            .await
+            .map_err(|error| error.to_string())?
+    } else {
+        Wallet::create(&data_dir, &indexer, chain)
+            .await
+            .map_err(|error| error.to_string())?
+    };
+    let address = wallet.address().await.map_err(|error| error.to_string())?;
+    let seed = wallet
+        .seed_phrase()
+        .await
+        .map_err(|error| error.to_string())?;
+    write_private(&data_dir.join("wallet.seed"), &seed)?;
+    CoordinatorConfig {
+        data_dir: data_dir.clone(),
+        indexer,
+        chain,
+    }
+    .save(&config_path)
+    .map_err(|error| error.to_string())?;
+    println!("board_address={address}");
+    println!("data_dir={}", data_dir.display());
+    println!("config={}", config_path.display());
+    Ok(())
+}
+
+async fn address(args: &[String]) -> Result<(), String> {
+    let flags = flags(args, &["--config"])?;
+    let config = load_config(&flags)?;
+    let wallet = Wallet::open_offline(&config.data_dir, config.chain)
+        .await
+        .map_err(|error| error.to_string())?;
+    println!(
+        "{}",
+        wallet.address().await.map_err(|error| error.to_string())?
+    );
+    Ok(())
+}
+
+async fn balance(args: &[String]) -> Result<(), String> {
+    let flags = flags(args, &["--config"])?;
+    let (_, mut wallet) = open_wallet(&flags).await?;
+    wallet.sync().await.map_err(|error| error.to_string())?;
+    let zats = wallet
+        .shielded_balance_zat()
+        .await
+        .map_err(|error| error.to_string())?;
+    println!("shielded_balance_zat={zats}");
+    Ok(())
+}
+
+async fn sync(args: &[String]) -> Result<(), String> {
+    let flags = flags(args, &["--config"])?;
+    let (_, mut wallet) = open_wallet(&flags).await?;
+    wallet.sync().await.map_err(|error| error.to_string())?;
+    println!("synced=true");
+    Ok(())
+}
+
+async fn seed(args: &[String]) -> Result<(), String> {
+    let flags = flags(args, &["--config"])?;
+    let config = load_config(&flags)?;
+    let wallet = Wallet::open_offline(&config.data_dir, config.chain)
+        .await
+        .map_err(|error| error.to_string())?;
+    println!(
+        "{}",
+        wallet
+            .seed_phrase()
+            .await
+            .map_err(|error| error.to_string())?
+    );
+    Ok(())
+}
+
+async fn open_wallet(
+    flags: &BTreeMap<String, String>,
+) -> Result<(CoordinatorConfig, Wallet), String> {
+    let config = load_config(flags)?;
+    let wallet = Wallet::open(&config.data_dir, &config.indexer, config.chain)
+        .await
+        .map_err(|error| error.to_string())?;
+    Ok((config, wallet))
+}
+
+fn load_config(flags: &BTreeMap<String, String>) -> Result<CoordinatorConfig, String> {
+    CoordinatorConfig::load(&config_path(flags)).map_err(|error| error.to_string())
+}
+
+fn config_path(flags: &BTreeMap<String, String>) -> PathBuf {
+    flags
+        .get("--config")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("coordinator.conf"))
+}
+
+fn flags(args: &[String], allowed: &[&str]) -> Result<BTreeMap<String, String>, String> {
+    let mut parsed = BTreeMap::new();
+    let mut index = 0;
+    while index < args.len() {
+        let flag = &args[index];
+        if !allowed.contains(&flag.as_str()) {
+            return Err(format!("unknown flag: {flag}"));
+        }
+        if parsed.contains_key(flag) {
+            return Err(format!("duplicate flag: {flag}"));
+        }
+        let value = args
+            .get(index + 1)
+            .ok_or_else(|| format!("missing value for {flag}"))?;
+        if value.starts_with("--") {
+            return Err(format!("missing value for {flag}"));
+        }
+        parsed.insert(flag.clone(), value.clone());
+        index += 2;
+    }
+    Ok(parsed)
+}
+
+fn write_private(path: &Path, contents: &str) -> Result<(), String> {
+    fs::write(path, contents)
+        .map_err(|error| format!("failed to write {}: {error}", path.display()))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(path, fs::Permissions::from_mode(0o600))
+            .map_err(|error| format!("failed to set permissions: {error}"))?;
+    }
+    Ok(())
+}
+
+fn usage() {
+    println!("ZatBoard coordinator");
+    println!();
+    println!("Usage:");
+    println!("  zatboard-coordinator init [--data-dir DIR] [--indexer URL] [--chain testnet] [--config FILE]");
+    println!("  zatboard-coordinator address [--config FILE]");
+    println!("  zatboard-coordinator balance [--config FILE]");
+    println!("  zatboard-coordinator sync [--config FILE]");
+    println!("  zatboard-coordinator seed [--config FILE]");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rejects_unknown_duplicate_and_missing_flag_values() {
+        assert!(flags(&["--indexr".to_string(), "x".to_string()], &["--indexer"]).is_err());
+        assert!(flags(&["--indexer".to_string()], &["--indexer"]).is_err());
+        assert!(flags(
+            &["--indexer".to_string(), "--chain".to_string()],
+            &["--indexer", "--chain"]
+        )
+        .is_err());
+        assert!(flags(
+            &[
+                "--indexer".to_string(),
+                "a".to_string(),
+                "--indexer".to_string(),
+                "b".to_string(),
+            ],
+            &["--indexer"]
+        )
+        .is_err());
+        assert!(flags(
+            &["--indexer".to_string(), "https://example.test".to_string()],
+            &["--indexer"]
+        )
+        .is_ok());
+    }
 }
