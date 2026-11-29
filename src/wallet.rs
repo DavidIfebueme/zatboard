@@ -71,6 +71,19 @@ impl Wallet {
         Ok(Self { client })
     }
 
+    pub async fn open_offline(data_dir: &Path, chain: ChainType) -> Result<Self, WalletError> {
+        let config = ClientConfig::builder()
+            .set_chain_type(chain)
+            .set_wallet_dir(data_dir.to_path_buf())
+            .set_wallet_config(WalletConfig::Read)
+            .build()
+            .map_err(|error| WalletError::Config(error.to_string()))?;
+        let client = LightClient::new(config, false)
+            .await
+            .map_err(|error| WalletError::Client(error.to_string()))?;
+        Ok(Self { client })
+    }
+
     pub async fn address(&self) -> Result<String, WalletError> {
         let addresses = self.client.unified_addresses_json().await;
         addresses
@@ -123,8 +136,8 @@ impl Wallet {
 
 fn parse_indexer(indexer: &str) -> Result<Uri, WalletError> {
     indexer
-        .parse()
-        .map_err(|error| WalletError::Indexer(format!("{error}")))
+        .parse::<Uri>()
+        .map_err(|error| WalletError::Indexer(error.to_string()))
 }
 
 #[cfg(unix)]

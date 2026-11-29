@@ -1,3 +1,4 @@
+use std::collections::HashSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 use zingolib::config::ChainType;
@@ -22,11 +23,21 @@ impl Default for CoordinatorConfig {
 impl CoordinatorConfig {
     pub fn load(path: &Path) -> Result<Self, ConfigError> {
         let text = fs::read_to_string(path).map_err(ConfigError::Read)?;
-        Self::parse(&text)
+        let mut config = Self::parse(&text)?;
+        if config.data_dir.is_relative() {
+            if let Some(parent) = path.parent() {
+                config.data_dir = parent
+                    .join(&config.data_dir)
+                    .components()
+                    .collect::<PathBuf>();
+            }
+        }
+        Ok(config)
     }
 
     pub fn parse(text: &str) -> Result<Self, ConfigError> {
         let mut config = Self::default();
+        let mut seen = HashSet::new();
         for line in text.lines() {
             let line = line.trim();
             if line.is_empty() {
@@ -35,8 +46,15 @@ impl CoordinatorConfig {
             let (key, value) = line
                 .split_once('=')
                 .ok_or_else(|| ConfigError::Malformed(line.to_string()))?;
+            let key = key.trim();
             let value = value.trim();
-            match key.trim() {
+            if !seen.insert(key.to_string()) {
+                return Err(ConfigError::Duplicate(key.to_string()));
+            }
+            if value.is_empty() {
+                return Err(ConfigError::Empty(key.to_string()));
+            }
+            match key {
                 "data_dir" => config.data_dir = PathBuf::from(value),
                 "indexer" => config.indexer = value.to_string(),
                 "chain" => {
@@ -59,8 +77,20 @@ impl CoordinatorConfig {
             self.indexer,
             self.chain
         );
-        fs::write(path, text).map_err(ConfigError::Write)
+        fs::write(path, text).map_err(ConfigError::Write)?;
+        secure(path)
     }
+}
+
+#[cfg(unix)]
+fn secure(path: &Path) -> Result<(), ConfigError> {
+    use std::os::unix::fs::PermissionsExt;
+    fs::set_permissions(path, fs::Permissions::from_mode(0o600)).map_err(ConfigError::Write)
+}
+
+#[cfg(not(unix))]
+fn secure(_: &Path) -> Result<(), ConfigError> {
+    Ok(())
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -73,6 +103,10 @@ pub enum ConfigError {
     Malformed(String),
     #[error("unknown key: {0}")]
     UnknownKey(String),
+    #[error("duplicate key: {0}")]
+    Duplicate(String),
+    #[error("empty value for: {0}")]
+    Empty(String),
     #[error("invalid chain: {0}")]
     Chain(String),
 }
@@ -87,12 +121,36 @@ mod tests {
         let dir = tempdir().unwrap();
         let path = dir.path().join("coordinator.conf");
         let config = CoordinatorConfig {
-            data_dir: PathBuf::from("./data"),
+            data_dir: dir.path().join("data"),
             indexer: "https://example.test:443".to_string(),
             chain: ChainType::Testnet,
         };
         config.save(&path).unwrap();
         assert_eq!(CoordinatorConfig::load(&path).unwrap(), config);
+    }
+
+    #[test]
+    fn resolves_relative_data_dir_against_config() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("coordinator.conf");
+        fs::write(
+            &path,
+            "data_dir=./data\nindexer=https://example.test:443\nchain=testnet\n",
+        )
+        .unwrap();
+        let config = CoordinatorConfig::load(&path).unwrap();
+        assert_eq!(config.data_dir, dir.path().join("data"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn saves_config_owner_only() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("coordinator.conf");
+        CoordinatorConfig::default().save(&path).unwrap();
+        let mode = fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
     }
 
     #[test]
@@ -108,6 +166,14 @@ mod tests {
         assert!(matches!(
             CoordinatorConfig::parse("not-a-line\n"),
             Err(ConfigError::Malformed(_))
+        ));
+        assert!(matches!(
+            CoordinatorConfig::parse("indexer=a\nindexer=b\n"),
+            Err(ConfigError::Duplicate(_))
+        ));
+        assert!(matches!(
+            CoordinatorConfig::parse("indexer=\n"),
+            Err(ConfigError::Empty(_))
         ));
     }
 }

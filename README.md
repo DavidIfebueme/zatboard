@@ -12,9 +12,11 @@ The coordinator owns a zingolib wallet and its data directory.
 cargo run --bin zatboard-coordinator -- init --data-dir ./coordinator_data --indexer https://testnet.zec.rocks:443 --chain testnet
 cargo run --bin zatboard-coordinator -- address
 cargo run --bin zatboard-coordinator -- balance
+cargo run --bin zatboard-coordinator -- sync
+cargo run --bin zatboard-coordinator -- seed
 ```
 
-`init` writes `coordinator.conf`, `coordinator_data/wallet.seed`, and the zingolib wallet file. The data directory is mode 0700 and the wallet files are mode 0600. Fund the printed address with testnet TAZ before running the coordinator.
+`init` writes `coordinator.conf`, `coordinator_data/wallet.seed`, and the zingolib wallet file. The data directory is mode 0700 and the wallet, seed, and config files are mode 0600. Fund the printed address with testnet TAZ before running the coordinator. `address` and `seed` work offline. `balance` and `sync` need the indexer.
 
 Testnet faucets: Fauzec, Valar, and `npx zcash-faucet <address>`.
 
