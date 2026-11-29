@@ -1,0 +1,51 @@
+# Decisions
+
+## D1. Transport
+
+zingolib 8 is the client for both the coordinator and the CLI. It speaks the lightwalletd gRPC protocol, so the indexer can be lightwalletd, Zaino, or Zebra's gRPC server. The indexer must report lightwallet protocol 0.5.0 or later.
+
+Rejected: Zallet as the default. It is the official wallet, but it needs a Zebra node and is still beta. It remains an optional adapter.
+
+## D2. Identity
+
+A challenge is sent to the user's shielded mailbox. The user returns it to prove they can decrypt it. The coordinator then issues an opaque session token.
+
+Rejected: address signatures. ZIP 304 is a draft, and Orchard address signatures are not standardized.
+
+## D3. Wire format
+
+The envelope is a 38-byte binary header plus a CBOR body, base64url encoded without padding. A 512-byte memo holds at most 384 raw bytes, leaving 346 body bytes. The plan budgets 340.
+
+Rejected: raw binary. zingolib's summary API keeps only text memos.
+
+## D4. Storage
+
+SQLite with WAL, a normalized schema, a single writer, and real transactions.
+
+Rejected: rewriting the whole tree on every command. The 0.1.0 store loses deletions and can corrupt on crash.
+
+## D5. Permissions
+
+Ancestor-checked ACL, private by default, explicit owner, admin group, no silent overwrite.
+
+Rejected: per-node checks only. They leak private subtrees.
+
+## D6. Responses
+
+Base64 text, pages of at most 340 body bytes. One memo per page. The client fetches further pages on demand and dedupes by request id and page.
+
+Rejected: single un-chunked replies. A 20-line history is already 1,129 bytes.
+
+## D7. Fees and abuse
+
+The board is invite-only. The admin issues one-time invite codes. The coordinator pays for replies, challenges, and token messages with a balance floor and a monthly ceiling. Users pay their own command fees.
+
+Rejected: proof of work on open registration. Invite-only makes it unnecessary.
+
+## D8. Confirmations and reorgs
+
+Act after a configurable finality depth, default 10 on testnet and 6 on mainnet. Persist the cursor height and block hash. Verify continuity and rescan on mismatch. Commands are idempotent by request id and transaction.
+
+## D9. Addresses
+
+Only Ironwood unified addresses with a shielded receiver. Reject transparent addresses, TEX addresses, and UAs with no shielded receiver.

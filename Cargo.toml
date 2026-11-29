@@ -1,7 +1,8 @@
 [package]
 name = "zatboard"
-version = "0.1.0"
+version = "0.2.0-dev.0"
 edition = "2021"
+rust-version = "1.98"
 description = "Private filesystem-style bulletin board and chat over Zcash memos"
 license = "MIT"
 repository = "https://github.com/DavidIfebueme/zatboard"
@@ -14,20 +15,15 @@ name = "zatboard"
 path = "bin/zatboard.rs"
 
 [[bin]]
-name = "zatboard-coordinator" 
+name = "zatboard-coordinator"
 path = "bin/coordinator.rs"
-
-[dependencies]
-serde = { version = "1.0.225", features = ["derive"] }
-sha2 = "0.10.9"
-tokio = { version = "1.0", features = ["full"] }
-rusqlite = { version = "0.29", features = ["bundled"] }
-tempfile = "3.8"
-serde_json = "1.0"
-toml = "0.8"
-warp = "0.3"
-
 
 [lib]
 name = "zatboard"
 path = "src/lib.rs"
+
+[dependencies]
+async-trait = "0.1"
+base64 = "0.22"
+thiserror = "2"
+tokio = { version = "1", features = ["sync"] }

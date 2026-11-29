@@ -1,5 +1,12 @@
 # Changelog
 
+## Unreleased
+
+### Changed
+- Start the v0.2 rewrite. The 0.1.0 client and coordinator are removed.
+- Add the framed envelope codec and the memo transport boundary.
+- Pin the Rust toolchain, commit the lockfile, and add CI.
+
 ## 0.1.0 - 2026-02-17
 
 ### Added
