@@ -49,10 +49,6 @@ impl Flags {
         self.0
     }
 
-    pub fn contains(self, flag: u8) -> bool {
-        self.0 & flag != 0
-    }
-
     pub fn with(self, flag: u8, enabled: bool) -> Self {
         if enabled {
             Self(self.0 | flag)
@@ -61,6 +57,8 @@ impl Flags {
         }
     }
 }
+
+const FLAG_MASK: u8 = Flags::LAST_PAGE | Flags::ERROR;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Envelope {
@@ -94,14 +92,7 @@ impl Envelope {
         raw.push(self.pages);
         raw.extend_from_slice(&self.body);
 
-        let text = URL_SAFE_NO_PAD.encode(&raw);
-        if text.len() > MAX_MEMO_BYTES {
-            return Err(EnvelopeError::TooLong {
-                len: text.len(),
-                max: MAX_MEMO_BYTES,
-            });
-        }
-        Ok(text)
+        Ok(URL_SAFE_NO_PAD.encode(&raw))
     }
 
     pub fn decode(text: &str) -> Result<Self, EnvelopeError> {
@@ -125,6 +116,9 @@ impl Envelope {
         }
         let kind = Kind::try_from(raw[2])?;
         let flags = Flags::new(raw[3]);
+        if flags.bits() & !FLAG_MASK != 0 {
+            return Err(EnvelopeError::BadFlags(flags.bits()));
+        }
         let mut id = [0u8; 16];
         id.copy_from_slice(&raw[4..20]);
         let mut token = [0u8; 16];
@@ -167,6 +161,8 @@ pub enum EnvelopeError {
     UnsupportedVersion(u8),
     #[error("unknown kind {0}")]
     UnknownKind(u8),
+    #[error("undefined flag bits 0x{0:02x}")]
+    BadFlags(u8),
     #[error("invalid page {page} of {pages}")]
     InvalidPage { page: u8, pages: u8 },
 }
@@ -291,5 +287,29 @@ mod tests {
             Envelope::decode(&text(&page_past_end)),
             Err(EnvelopeError::InvalidPage { page: 2, pages: 1 })
         ));
+
+        let no_pages = raw_frame(4, 0, 1, 0, b"");
+        assert!(matches!(
+            Envelope::decode(&text(&no_pages)),
+            Err(EnvelopeError::InvalidPage { page: 1, pages: 0 })
+        ));
+
+        let bad_flags = raw_frame(4, 0b1000_0000, 1, 1, b"");
+        assert!(matches!(
+            Envelope::decode(&text(&bad_flags)),
+            Err(EnvelopeError::BadFlags(0b1000_0000))
+        ));
+    }
+
+    #[test]
+    fn header_fields_decode_in_order() {
+        let decoded = Envelope::decode(&text(&raw_frame(4, 0, 1, 1, b"x"))).unwrap();
+        assert_eq!(decoded.kind, Kind::Command);
+        assert_eq!(decoded.flags, Flags::new(0));
+        assert_eq!(decoded.id, [7u8; 16]);
+        assert_eq!(decoded.token, [9u8; 16]);
+        assert_eq!(decoded.page, 1);
+        assert_eq!(decoded.pages, 1);
+        assert_eq!(decoded.body, b"x");
     }
 }

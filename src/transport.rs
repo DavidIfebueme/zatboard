@@ -1,7 +1,10 @@
 use async_trait::async_trait;
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use tokio::sync::Mutex;
+
+static NEXT_TX: AtomicU64 = AtomicU64::new(1);
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TxId(pub String);
@@ -51,7 +54,6 @@ struct FakeState {
     blocks: HashMap<u32, [u8; 32]>,
     inbound: Vec<InboundMemo>,
     sent: Vec<SentBatch>,
-    next_tx: u64,
 }
 
 #[derive(Debug, Clone)]
@@ -69,7 +71,6 @@ impl FakeTransport {
                 blocks: HashMap::new(),
                 inbound: Vec::new(),
                 sent: Vec::new(),
-                next_tx: 1,
             })),
         }
     }
@@ -140,9 +141,11 @@ impl MemoTransport for FakeTransport {
         if to.is_empty() {
             return Err(TransportError::Recipient("empty address".to_string()));
         }
+        if memos.is_empty() {
+            return Err(TransportError::Send("empty memo batch".to_string()));
+        }
+        let txid = TxId(format!("fake-{}", NEXT_TX.fetch_add(1, Ordering::Relaxed)));
         let mut state = self.state.lock().await;
-        let txid = TxId(format!("fake-{}", state.next_tx));
-        state.next_tx += 1;
         state.sent.push(SentBatch {
             to: to.to_string(),
             memos: memos.to_vec(),

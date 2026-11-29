@@ -10,6 +10,8 @@ A memo carries one envelope. The envelope is a 38-byte header followed by a CBOR
 | version | 1 | `1` |
 | kind | 1 | 1 register, 2 auth request, 3 auth, 4 command, 5 response |
 | flags | 1 | bit 0 last page, bit 1 error |
+
+Version 1 defines only bits 0 and 1. A frame with any other flag bit set is rejected.
 | request id | 16 | random, echoed in the response |
 | token | 16 | session token, zero for register and auth |
 | page | 1 | starts at 1 |
@@ -45,3 +47,5 @@ An auth request envelope carries the reply address. The coordinator issues a fre
 Every command carries the session token. Unknown tokens get no reply. Expired or revoked tokens that map to a known user get one error page per hour.
 
 Each request has a random 16-byte id. The coordinator stores `(txid, memo_key)` and the request id, so a duplicate delivery or a crash retry does not re-execute the command.
+
+The receive cursor is inclusive. A caller passes the last processed height, receives memos at or above it, and dedupes by transaction id and memo key.
