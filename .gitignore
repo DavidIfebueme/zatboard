@@ -3,3 +3,5 @@
 /client_data
 /coordinator.toml
 *.log
+
+/coordinator.conf
