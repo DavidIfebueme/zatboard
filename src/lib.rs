@@ -1,3 +1,4 @@
+pub mod admin;
 pub mod body;
 pub mod config;
 pub mod cursor;

@@ -343,14 +343,12 @@ impl Handler {
 }
 
 fn fit_response(response: Response) -> Response {
-    if let Response::Ok { .. } = &response {
-        let oversized = match Body::Response(response.clone()).encode() {
-            Ok(body) => body.len() > MAX_BODY_BYTES,
-            Err(_) => true,
-        };
-        if oversized {
-            return error(ErrorCode::Invalid, "response too large");
-        }
+    let oversized = match Body::Response(response.clone()).encode() {
+        Ok(body) => body.len() > MAX_BODY_BYTES,
+        Err(_) => true,
+    };
+    if oversized {
+        return error(ErrorCode::Invalid, "response too large");
     }
     response
 }

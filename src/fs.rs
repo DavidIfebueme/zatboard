@@ -43,6 +43,12 @@ impl Path {
             if component.contains('\0') {
                 return Err(FsError::Invalid("path contains a NUL byte".to_string()));
             }
+            if !component
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-'))
+            {
+                return Err(FsError::Invalid("invalid name".to_string()));
+            }
             if component.len() > MAX_NAME_BYTES {
                 return Err(FsError::Invalid("name is too long".to_string()));
             }
@@ -125,7 +131,10 @@ impl Fs {
             .split()
             .ok_or_else(|| FsError::Invalid("cannot create the root".to_string()))?;
         let parent = self.resolve(&parent_path)?;
-        if !self.readable(user, &parent)? || !self.can_write(user, &parent)? {
+        if !self.readable(user, &parent)? {
+            return Err(FsError::NotFound);
+        }
+        if !self.can_write(user, &parent)? {
             return Err(FsError::Denied);
         }
         if parent.kind != NodeKind::Directory {
@@ -166,7 +175,10 @@ impl Fs {
             .split()
             .ok_or_else(|| FsError::Invalid("cannot write the root".to_string()))?;
         let parent = self.resolve(&parent_path)?;
-        if !self.readable(user, &parent)? || !self.can_write(user, &parent)? {
+        if !self.readable(user, &parent)? {
+            return Err(FsError::NotFound);
+        }
+        if !self.can_write(user, &parent)? {
             return Err(FsError::Denied);
         }
         if parent.kind != NodeKind::Directory {
@@ -210,14 +222,20 @@ impl Fs {
             .split()
             .ok_or_else(|| FsError::Invalid("cannot remove the root".to_string()))?;
         let parent = self.resolve(&parent_path)?;
-        if !self.readable(user, &parent)? || !self.can_write(user, &parent)? {
+        if !self.readable(user, &parent)? {
+            return Err(FsError::NotFound);
+        }
+        if !self.can_write(user, &parent)? {
             return Err(FsError::Denied);
         }
         let node = self
             .store
             .child(parent.id, name)?
             .ok_or(FsError::NotFound)?;
-        if !self.writable(user, &node)? {
+        if !self.readable(user, &node)? {
+            return Err(FsError::NotFound);
+        }
+        if !self.can_write(user, &node)? {
             return Err(FsError::Denied);
         }
         self.store.delete_node(node.id)?;
@@ -228,6 +246,9 @@ impl Fs {
 
     pub fn chmod(&self, user: &User, path: &str, mode: Mode, now: i64) -> Result<String, FsError> {
         let path = Path::parse(path)?;
+        if path.is_root() {
+            return Err(FsError::Invalid("cannot modify the root".to_string()));
+        }
         let node = self.resolve(&path)?;
         if !self.readable(user, &node)? {
             return Err(FsError::NotFound);
@@ -255,6 +276,9 @@ impl Fs {
         now: i64,
     ) -> Result<String, FsError> {
         let path = Path::parse(path)?;
+        if path.is_root() {
+            return Err(FsError::Invalid("cannot modify the root".to_string()));
+        }
         let node = self.manageable(user, &path)?;
         let target = self
             .store
@@ -287,6 +311,9 @@ impl Fs {
         now: i64,
     ) -> Result<String, FsError> {
         let path = Path::parse(path)?;
+        if path.is_root() {
+            return Err(FsError::Invalid("cannot modify the root".to_string()));
+        }
         let node = self.manageable(user, &path)?;
         let target = self
             .store
@@ -374,6 +401,9 @@ impl Fs {
     }
 
     fn can_write(&self, user: &User, node: &Node) -> Result<bool, FsError> {
+        if node.id == ROOT_ID {
+            return Ok(user.is_admin || node.owner_id == user.id);
+        }
         if user.is_admin || node.owner_id == user.id || node.visibility == Visibility::MembersWrite
         {
             return Ok(true);
@@ -521,7 +551,7 @@ mod tests {
         ));
         assert!(matches!(
             fixture.fs.rm(&fixture.bob, "/board/secret", 2_003),
-            Err(FsError::Denied)
+            Err(FsError::NotFound)
         ));
     }
 
@@ -722,12 +752,16 @@ mod tests {
             "/board/",
             "/board/note\0",
             "/a/b/c/d/e/f/g",
+            "/board/bad\nname",
+            "/board/bad name",
+            "/board/é",
         ] {
             assert!(
                 matches!(Path::parse(input), Err(FsError::Invalid(_))),
                 "{input}"
             );
         }
+        assert!(Path::parse("/board/good-name_1.txt").is_ok());
         assert!(matches!(
             Path::parse(&format!("/board/{}", "a".repeat(MAX_NAME_BYTES + 1))),
             Err(FsError::Invalid(_))
@@ -771,6 +805,35 @@ mod tests {
             .write(&fixture.alice, "/board/notes/one", "hello", false, 2_001)
             .unwrap();
 
+        fixture
+            .fs
+            .rm(&fixture.alice, "/board/notes/one", 2_002)
+            .unwrap();
+        fixture
+            .fs
+            .chmod(&fixture.alice, "/board/notes", Mode::MembersRead, 2_003)
+            .unwrap();
+        fixture
+            .fs
+            .grant(
+                &fixture.alice,
+                "/board/notes",
+                fixture.bob.id,
+                Perm::Read,
+                2_004,
+            )
+            .unwrap();
+        fixture
+            .fs
+            .revoke(
+                &fixture.alice,
+                "/board/notes",
+                fixture.bob.id,
+                Perm::Read,
+                2_005,
+            )
+            .unwrap();
+
         let connection = Connection::open(&fixture.path).unwrap();
         let actions: Vec<String> = connection
             .prepare("SELECT action FROM audit ORDER BY id")
@@ -779,6 +842,278 @@ mod tests {
             .unwrap()
             .map(Result::unwrap)
             .collect();
-        assert_eq!(actions, vec!["fs.mkdir", "fs.write"]);
+        assert_eq!(
+            actions,
+            vec![
+                "fs.mkdir",
+                "fs.write",
+                "fs.rm",
+                "fs.chmod",
+                "fs.grant",
+                "fs.revoke"
+            ]
+        );
+    }
+
+    #[test]
+    fn mkdir_rejects_an_existing_child() {
+        let fixture = Fixture::new();
+        fixture
+            .fs
+            .mkdir(&fixture.alice, "/board/dup", 2_000)
+            .unwrap();
+        assert!(matches!(
+            fixture.fs.mkdir(&fixture.alice, "/board/dup", 2_001),
+            Err(FsError::Exists)
+        ));
+    }
+
+    #[test]
+    fn the_root_cannot_be_reconfigured_or_written_by_members() {
+        let fixture = Fixture::new();
+        assert!(matches!(
+            fixture
+                .fs
+                .chmod(&fixture.admin, "/", Mode::MembersWrite, 2_000),
+            Err(FsError::Invalid(_))
+        ));
+        assert!(matches!(
+            fixture
+                .fs
+                .grant(&fixture.admin, "/", fixture.alice.id, Perm::Write, 2_001),
+            Err(FsError::Invalid(_))
+        ));
+        assert!(matches!(
+            fixture
+                .fs
+                .revoke(&fixture.admin, "/", fixture.alice.id, Perm::Write, 2_002),
+            Err(FsError::Invalid(_))
+        ));
+
+        fixture
+            .store
+            .update_visibility(ROOT_ID, Visibility::MembersWrite, 2_003)
+            .unwrap();
+        assert!(matches!(
+            fixture.fs.mkdir(&fixture.alice, "/evil", 2_004),
+            Err(FsError::Denied)
+        ));
+        assert!(matches!(
+            fixture.fs.rm(&fixture.alice, "/board", 2_005),
+            Err(FsError::Denied)
+        ));
+        assert_eq!(fixture.fs.ls(&fixture.alice, "/").unwrap(), "board/");
+    }
+
+    #[test]
+    fn forbidden_mutations_look_like_missing_paths() {
+        let fixture = Fixture::new();
+        fixture
+            .fs
+            .mkdir(&fixture.alice, "/board/private", 2_000)
+            .unwrap();
+        for path in ["/board/private/x", "/board/missing/x"] {
+            assert!(matches!(
+                fixture.fs.mkdir(&fixture.bob, path, 2_001),
+                Err(FsError::NotFound)
+            ));
+            assert!(matches!(
+                fixture.fs.write(&fixture.bob, path, "x", false, 2_002),
+                Err(FsError::NotFound)
+            ));
+        }
+        assert!(matches!(
+            fixture.fs.rm(&fixture.bob, "/board/private", 2_003),
+            Err(FsError::NotFound)
+        ));
+    }
+
+    fn check(
+        fixture: &Fixture,
+        path: &str,
+        admin: (bool, bool),
+        alice: (bool, bool),
+        bob: (bool, bool),
+    ) {
+        let node = fixture.fs.resolve(&Path::parse(path).unwrap()).unwrap();
+        for (user, expected) in [
+            (&fixture.admin, admin),
+            (&fixture.alice, alice),
+            (&fixture.bob, bob),
+        ] {
+            assert_eq!(
+                fixture.fs.readable(user, &node).unwrap(),
+                expected.0,
+                "{path} read"
+            );
+            assert_eq!(
+                fixture.fs.writable(user, &node).unwrap(),
+                expected.1,
+                "{path} write"
+            );
+        }
+    }
+
+    #[test]
+    fn acl_matrix_matches_the_model() {
+        let fixture = Fixture::new();
+        fixture
+            .fs
+            .mkdir(&fixture.alice, "/board/alice-private", 2_000)
+            .unwrap();
+        fixture
+            .fs
+            .write(
+                &fixture.alice,
+                "/board/alice-private/public",
+                "p",
+                false,
+                2_001,
+            )
+            .unwrap();
+        fixture
+            .fs
+            .chmod(
+                &fixture.alice,
+                "/board/alice-private/public",
+                Mode::MembersRead,
+                2_002,
+            )
+            .unwrap();
+        fixture
+            .fs
+            .mkdir(&fixture.alice, "/board/shared", 2_003)
+            .unwrap();
+        fixture
+            .fs
+            .chmod(&fixture.alice, "/board/shared", Mode::MembersRead, 2_004)
+            .unwrap();
+        fixture
+            .fs
+            .write(&fixture.alice, "/board/shared/file", "f", false, 2_005)
+            .unwrap();
+        fixture
+            .fs
+            .chmod(
+                &fixture.alice,
+                "/board/shared/file",
+                Mode::MembersWrite,
+                2_006,
+            )
+            .unwrap();
+
+        check(&fixture, "/", (true, true), (true, false), (true, false));
+        check(&fixture, "/board", (true, true), (true, true), (true, true));
+        check(
+            &fixture,
+            "/board/alice-private",
+            (true, true),
+            (true, true),
+            (false, false),
+        );
+        check(
+            &fixture,
+            "/board/alice-private/public",
+            (true, true),
+            (true, true),
+            (false, false),
+        );
+        check(
+            &fixture,
+            "/board/shared",
+            (true, true),
+            (true, true),
+            (true, false),
+        );
+        check(
+            &fixture,
+            "/board/shared/file",
+            (true, true),
+            (true, true),
+            (true, true),
+        );
+
+        fixture
+            .fs
+            .grant(
+                &fixture.alice,
+                "/board/alice-private",
+                fixture.bob.id,
+                Perm::Read,
+                2_007,
+            )
+            .unwrap();
+        check(
+            &fixture,
+            "/board/alice-private",
+            (true, true),
+            (true, true),
+            (true, false),
+        );
+        check(
+            &fixture,
+            "/board/alice-private/public",
+            (true, true),
+            (true, true),
+            (true, false),
+        );
+        fixture
+            .fs
+            .revoke(
+                &fixture.alice,
+                "/board/alice-private",
+                fixture.bob.id,
+                Perm::Read,
+                2_008,
+            )
+            .unwrap();
+        check(
+            &fixture,
+            "/board/alice-private/public",
+            (true, true),
+            (true, true),
+            (false, false),
+        );
+    }
+
+    #[test]
+    fn concurrent_mkdir_under_board_keeps_every_node() {
+        let fixture = Fixture::new();
+        std::thread::scope(|scope| {
+            for index in 0..8 {
+                let fs = fixture.fs.clone();
+                let user = fixture.alice.clone();
+                scope.spawn(move || {
+                    fs.mkdir(&user, &format!("/board/t{index}"), 3_000).unwrap();
+                });
+            }
+        });
+        let listing = fixture.fs.ls(&fixture.alice, "/board").unwrap();
+        for index in 0..8 {
+            assert!(listing.contains(&format!("t{index}/")), "{listing}");
+        }
+    }
+
+    #[test]
+    fn concurrent_write_to_the_same_path_has_one_winner() {
+        let fixture = Fixture::new();
+        let successes = std::sync::atomic::AtomicUsize::new(0);
+        std::thread::scope(|scope| {
+            for index in 0..8 {
+                let fs = fixture.fs.clone();
+                let user = fixture.alice.clone();
+                let successes = &successes;
+                scope.spawn(move || {
+                    match fs.write(&user, "/board/race", &format!("v{index}"), false, 4_000) {
+                        Ok(_) => {
+                            successes.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                        }
+                        Err(FsError::Exists) => {}
+                        Err(other) => panic!("unexpected error: {other:?}"),
+                    }
+                });
+            }
+        });
+        assert_eq!(successes.load(std::sync::atomic::Ordering::SeqCst), 1);
     }
 }

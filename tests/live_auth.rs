@@ -306,21 +306,13 @@ async fn registers_authenticates_and_reports_whoami() {
         .expect("the live user was not stored");
     assert_eq!(data, format!("id={} name=liveuser", user.id));
 
-    let admin_id = match store
-        .user_by_reply("u1admin")
-        .expect("failed to look up the admin user")
-    {
-        Some(admin) => admin.id,
-        None => store
-            .create_user("u1admin", "admin", true, now_seconds())
-            .expect("failed to create the admin user"),
-    };
-    store
-        .set_admin(admin_id, true)
-        .expect("failed to promote the admin user");
-    store
-        .ensure_root(admin_id, now_seconds())
-        .expect("failed to create the root and board");
+    zatboard::admin::init_admin(
+        &store,
+        "ztestsapling1qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqfhgwqu",
+        "admin",
+        now_seconds(),
+    )
+    .expect("failed to initialize the admin");
 
     let board = Board {
         coordinator: coordinator.as_ref(),
