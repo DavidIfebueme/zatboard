@@ -136,6 +136,11 @@ impl Wallet {
         let recipient_address = to
             .parse::<ZcashAddress>()
             .map_err(|error| WalletError::Recipient(error.to_string()))?;
+        if !recipient_address.can_receive_memo() {
+            return Err(WalletError::Recipient(
+                "transparent addresses are not supported".to_string(),
+            ));
+        }
         let amount =
             Zatoshis::from_u64(amount_zat).map_err(|error| WalletError::Send(error.to_string()))?;
         let receiver = Receiver {
