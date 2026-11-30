@@ -80,22 +80,22 @@ impl Handler {
         if self.store.is_locked(&subject, now)? {
             return Ok(());
         }
-        if !self.store.increment_limited(
-            CHALLENGE_KEY,
-            now / DAY_SECONDS,
-            self.config.daily_challenge_limit,
-        )? {
-            return self
-                .send_error(
-                    reply,
-                    envelope.id,
-                    ErrorCode::Rate,
-                    "daily challenge limit reached",
-                )
-                .await;
+        let window = now / DAY_SECONDS;
+        if !self
+            .store
+            .has_capacity(CHALLENGE_KEY, window, self.config.daily_challenge_limit)?
+        {
+            return Ok(());
         }
         match self.identity.register(reply.to_string(), name, invite, now) {
             Ok(registration) => {
+                if !self.store.increment_limited(
+                    CHALLENGE_KEY,
+                    window,
+                    self.config.daily_challenge_limit,
+                )? {
+                    return Ok(());
+                }
                 self.store.clear_failures(&subject)?;
                 self.send_response(
                     reply,
@@ -106,11 +106,20 @@ impl Handler {
                 )
                 .await
             }
-            Err(IdentityError::Store(StoreError::Conflict))
-            | Err(IdentityError::AlreadyRegistered) => {
+            Err(IdentityError::AlreadyRegistered) => {
                 self.record_failure(&subject, now)?;
                 self.send_error(reply, envelope.id, ErrorCode::Auth, "already registered")
                     .await
+            }
+            Err(IdentityError::DisplayNameTaken)
+            | Err(IdentityError::Store(StoreError::Conflict)) => {
+                self.send_error(
+                    reply,
+                    envelope.id,
+                    ErrorCode::Invalid,
+                    "display name already in use",
+                )
+                .await
             }
             Err(IdentityError::Store(_)) => {
                 self.send_error(reply, envelope.id, ErrorCode::Internal, "internal error")
@@ -144,22 +153,22 @@ impl Handler {
         if !is_anonymous(envelope) || parse_shielded_recipient(reply).is_err() {
             return Ok(());
         }
-        if !self.store.increment_limited(
-            CHALLENGE_KEY,
-            now / DAY_SECONDS,
-            self.config.daily_challenge_limit,
-        )? {
-            return self
-                .send_error(
-                    reply,
-                    envelope.id,
-                    ErrorCode::Rate,
-                    "daily challenge limit reached",
-                )
-                .await;
+        let window = now / DAY_SECONDS;
+        if !self
+            .store
+            .has_capacity(CHALLENGE_KEY, window, self.config.daily_challenge_limit)?
+        {
+            return Ok(());
         }
         match self.identity.auth_request(reply.to_string(), now) {
             Ok(registration) => {
+                if !self.store.increment_limited(
+                    CHALLENGE_KEY,
+                    window,
+                    self.config.daily_challenge_limit,
+                )? {
+                    return Ok(());
+                }
                 self.send_response(
                     reply,
                     envelope.id,
@@ -272,7 +281,7 @@ impl Handler {
         let body = Body::Response(response).encode()?;
         let envelope = Envelope {
             kind: Kind::Response,
-            flags: Flags::new(0),
+            flags: Flags::new(0).with(Flags::LAST_PAGE, true),
             id,
             token: ZERO_TOKEN,
             page: 1,
@@ -499,6 +508,86 @@ mod tests {
         let Response::Challenge { .. } = response(&text(last)) else {
             panic!("the valid invite must still produce a challenge");
         };
+    }
+
+    #[tokio::test]
+    async fn auth_sends_a_token_to_the_stored_reply_address() {
+        let fixture = Fixture::new(config());
+        let invite = fixture.identity.issue_invite(None, 7, 1_000).unwrap();
+        fixture
+            .handler
+            .handle(&register_memo([30; 16], ALICE, "alice", &invite), 2_000)
+            .await
+            .unwrap();
+        let sent = fixture.sent().await;
+        let Response::Challenge { value } = response(&text(&sent[0])) else {
+            panic!("expected a challenge response");
+        };
+        let auth = memo(
+            Kind::Auth,
+            [31; 16],
+            ZERO_TOKEN,
+            Body::Auth { challenge: value },
+        );
+        fixture.handler.handle(&auth, 2_001).await.unwrap();
+        let sent = fixture.sent().await;
+        let last = sent.last().expect("a token response was sent");
+        assert_eq!(last.to, ALICE);
+        let Response::Token { value: token } = response(&text(last)) else {
+            panic!("expected a token response");
+        };
+        let user = fixture.identity.verify_token(token, 2_002).unwrap();
+        assert_eq!(user.display_name, "alice");
+    }
+
+    #[tokio::test]
+    async fn unknown_and_revoked_tokens_get_no_reply() {
+        let fixture = Fixture::new(config());
+        let unknown = memo(
+            Kind::Command,
+            [32; 16],
+            [9; 16],
+            Body::Command(Command::Whoami),
+        );
+        fixture.handler.handle(&unknown, 2_000).await.unwrap();
+        assert!(fixture.sent().await.is_empty());
+
+        let (_, token) = session(&fixture, ALICE, "alice");
+        fixture.identity.revoke(token, 2_001).unwrap();
+        let revoked = memo(
+            Kind::Command,
+            [33; 16],
+            token,
+            Body::Command(Command::Whoami),
+        );
+        fixture.handler.handle(&revoked, 2_002).await.unwrap();
+        assert!(fixture.sent().await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_taken_display_name_is_an_invalid_request() {
+        let fixture = Fixture::new(config());
+        let first = fixture.identity.issue_invite(None, 7, 1_000).unwrap();
+        fixture
+            .identity
+            .register(ALICE.to_string(), "alice".to_string(), first, 1_000)
+            .unwrap();
+        let second = fixture.identity.issue_invite(None, 7, 1_000).unwrap();
+        fixture
+            .handler
+            .handle(&register_memo([34; 16], BOB, "alice", &second), 2_000)
+            .await
+            .unwrap();
+        let sent = fixture.sent().await;
+        let last = sent.last().expect("an error response was sent");
+        assert_eq!(last.to, BOB);
+        assert_eq!(
+            response(&text(last)),
+            Response::Err {
+                code: ErrorCode::Invalid,
+                message: "display name already in use".to_string(),
+            }
+        );
     }
 
     #[tokio::test]
@@ -740,15 +829,8 @@ mod tests {
             .await
             .unwrap();
         let sent = fixture.sent().await;
-        assert_eq!(sent.len(), 2);
-        assert_eq!(sent[1].to, BOB);
-        assert_eq!(
-            response(&text(&sent[1])),
-            Response::Err {
-                code: ErrorCode::Rate,
-                message: "daily challenge limit reached".to_string(),
-            }
-        );
+        assert_eq!(sent.len(), 1);
+        assert!(fixture.store.user_by_reply(BOB).unwrap().is_none());
     }
 
     #[tokio::test]

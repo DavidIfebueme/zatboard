@@ -285,16 +285,16 @@ impl Store {
         Ok(())
     }
 
-    pub fn revoke_invite(&self, code_hash: [u8; 32], now: i64) -> Result<(), StoreError> {
+    pub fn revoke_invite(&self, code_hash: [u8; 32], now: i64) -> Result<bool, StoreError> {
         let connection = self.lock()?;
-        connection
+        let updated = connection
             .execute(
                 "UPDATE invites SET revoked_at = ?2
                  WHERE code_hash = ?1 AND used_at IS NULL AND revoked_at IS NULL",
                 params![code_hash.as_slice(), now],
             )
             .map_err(|error| StoreError::Write(error.to_string()))?;
-        Ok(())
+        Ok(updated == 1)
     }
 
     pub fn register_user(
@@ -542,6 +542,19 @@ impl Store {
         Ok(())
     }
 
+    pub fn has_capacity(&self, key: &str, window: i64, limit: u32) -> Result<bool, StoreError> {
+        let connection = self.lock()?;
+        let count: Option<i64> = connection
+            .query_row(
+                "SELECT count FROM limits WHERE key = ?1 AND window = ?2",
+                params![key, window],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(|error| StoreError::Read(error.to_string()))?;
+        Ok(count.unwrap_or(0) < i64::from(limit))
+    }
+
     pub fn increment_limited(
         &self,
         key: &str,
@@ -628,7 +641,7 @@ impl Store {
             transaction
                 .execute(
                     "UPDATE failures SET locked_until = ?2 WHERE subject = ?1",
-                    params![subject, now + lockout_seconds],
+                    params![subject, now.saturating_add(lockout_seconds)],
                 )
                 .map_err(|error| StoreError::Write(error.to_string()))?;
         }

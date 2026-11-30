@@ -226,9 +226,12 @@ fn invite_revoke(args: &[String]) -> Result<(), String> {
     }
     let flags = flags(rest, &["--config"])?;
     let code = normalize_invite(code).map_err(|error| error.to_string())?;
-    open_store(&flags)?
+    if !open_store(&flags)?
         .revoke_invite(hash_invite(&code), now_seconds())
-        .map_err(|error| error.to_string())?;
+        .map_err(|error| error.to_string())?
+    {
+        return Err("invite not found or already used".to_string());
+    }
     println!("revoked={code}");
     Ok(())
 }

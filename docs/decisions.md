@@ -59,3 +59,7 @@ Board reply addresses must be unified addresses with a shielded receiver. Admin 
 ## D10. Validation boundary
 
 The wire handler validates the reply address with `wallet::parse_shielded_recipient` before calling `Identity::register`. The identity service validates the display name with `identity::validate_display_name`. The store enforces uniqueness. Internal callers and tests may call the identity service with already-validated input.
+
+## D11. Expired and revoked tokens
+
+The handler drops a command whose token does not verify, including expired and revoked tokens. The per-hour `EAUTH` reply is deferred until the client CLI needs it, because mapping an expired token to a user requires a token index that outlives the session. The client shows a timeout and suggests `login`.
