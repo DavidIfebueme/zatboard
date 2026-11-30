@@ -540,7 +540,7 @@ pub async fn execute_command(
         if page_envelope.id == fetch_id {
             return match page_response {
                 Response::Err { code, message } => Err(ClientError::Remote {
-                    code: format!("{code:?}"),
+                    code: (code as u8).to_string(),
                     message,
                 }),
                 other => Err(ClientError::Unexpected(format!(
@@ -1205,7 +1205,7 @@ pub fn write_private(path: &Path, contents: &str) -> Result<(), ClientError> {
 
 #[cfg(unix)]
 fn open_private(path: &Path) -> Result<fs::File, ClientError> {
-    use std::os::unix::fs::OpenOptionsExt;
+    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
     match fs::OpenOptions::new()
         .write(true)
         .create_new(true)
@@ -1213,12 +1213,16 @@ fn open_private(path: &Path) -> Result<fs::File, ClientError> {
         .open(path)
     {
         Ok(file) => Ok(file),
-        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => fs::OpenOptions::new()
-            .write(true)
-            .truncate(true)
-            .mode(0o600)
-            .open(path)
-            .map_err(|error| ClientError::Write(format!("{}: {error}", path.display()))),
+        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+            fs::set_permissions(path, fs::Permissions::from_mode(0o600)).map_err(|error| {
+                ClientError::Permissions(format!("{}: {error}", path.display()))
+            })?;
+            fs::OpenOptions::new()
+                .write(true)
+                .truncate(true)
+                .open(path)
+                .map_err(|error| ClientError::Write(format!("{}: {error}", path.display())))
+        }
         Err(error) => Err(ClientError::Write(format!("{}: {error}", path.display()))),
     }
 }
