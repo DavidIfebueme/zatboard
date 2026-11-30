@@ -73,3 +73,7 @@ The filesystem service writes the audit row immediately after the mutation in a 
 The outbox commits response pages after the filesystem mutation, not in the same transaction. A crash between the two replays the memo on the next poll. Chat writes carry the request id and a unique `(node_id, request_id)` key, so a replay stores one line. The other mutations replay to a state-correct result with an error response (`file exists`, `not found`), which the client resolves by reading the path. A full transaction wrap stays a Phase 6 hardening item.
 
 A failed send records an attempt and waits before the next try. The first retry is immediate, then the delay starts at 30 seconds and doubles up to an hour. Fee accounting per send is deferred to Phase 6 because a transport send returns a transaction id, not a fee; the wallet summary holds the fee.
+
+## D14. Client response cache
+
+The client keeps no response cache across runs. Each command is one request with a fresh id, and the wallet memo history is the durable record. A retry uses a new request.
