@@ -44,7 +44,7 @@ impl Identity {
         let code = encode_invite(random_invite_value());
         let expires_at = now + i64::from(ttl_days) * SECONDS_PER_DAY;
         self.store
-            .create_invite(hash_invite(&code), created_by, expires_at)?;
+            .create_invite(hash_invite(&code), created_by, now, expires_at)?;
         Ok(code)
     }
 
@@ -55,6 +55,10 @@ impl Identity {
         invite: String,
         now: i64,
     ) -> Result<Registration, IdentityError> {
+        validate_display_name(&display_name)?;
+        if self.store.user_by_reply(&reply_ua)?.is_some() {
+            return Err(IdentityError::AlreadyRegistered);
+        }
         let code = normalize_invite(&invite)?;
         let user_id =
             match self
@@ -150,6 +154,18 @@ pub fn hash_invite(code: &str) -> [u8; 32] {
     hash_bytes(code.as_bytes())
 }
 
+pub fn validate_display_name(name: &str) -> Result<(), IdentityError> {
+    if !(3..=32).contains(&name.len()) {
+        return Err(IdentityError::InvalidName);
+    }
+    if !name.bytes().all(|byte| {
+        byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'_' || byte == b'-'
+    }) {
+        return Err(IdentityError::InvalidName);
+    }
+    Ok(())
+}
+
 fn hash_bytes(bytes: &[u8]) -> [u8; 32] {
     let mut hasher = Sha256::new();
     hasher.update(bytes);
@@ -172,6 +188,10 @@ pub enum IdentityError {
     Store(#[from] StoreError),
     #[error("invalid invite code")]
     InvalidInvite,
+    #[error("invalid display name")]
+    InvalidName,
+    #[error("reply address is already registered")]
+    AlreadyRegistered,
     #[error("unknown reply address")]
     UnknownUser,
     #[error("invalid or expired challenge")]
@@ -332,7 +352,7 @@ mod tests {
 
         let second = identity.issue_invite(None, INVITE_TTL_DAYS, 1_000).unwrap();
         assert!(matches!(
-            identity.register("u1other".to_string(), "ALICE".to_string(), second, 1_001),
+            identity.register("u1other".to_string(), "alice".to_string(), second, 1_001),
             Err(IdentityError::Store(StoreError::Conflict))
         ));
 
@@ -340,5 +360,53 @@ mod tests {
             identity.auth_request("u1missing".to_string(), 1_002),
             Err(IdentityError::UnknownUser)
         ));
+    }
+
+    #[test]
+    fn refuses_a_second_registration_for_the_same_reply_address() {
+        let (_dir, identity) = identity();
+        let first = identity.issue_invite(None, INVITE_TTL_DAYS, 1_000).unwrap();
+        register(&identity, &first, "alice", 1_000);
+        let second = identity.issue_invite(None, INVITE_TTL_DAYS, 1_000).unwrap();
+        assert!(matches!(
+            identity.register("u1alice".to_string(), "other".to_string(), second, 1_001),
+            Err(IdentityError::AlreadyRegistered)
+        ));
+    }
+
+    #[test]
+    fn failed_registration_keeps_the_invite_redeemable() {
+        let (_dir, identity) = identity();
+        let first = identity.issue_invite(None, INVITE_TTL_DAYS, 1_000).unwrap();
+        register(&identity, &first, "alice", 1_000);
+        let second = identity.issue_invite(None, INVITE_TTL_DAYS, 1_000).unwrap();
+        assert!(matches!(
+            identity.register(
+                "u1alice".to_string(),
+                "other".to_string(),
+                second.clone(),
+                1_001
+            ),
+            Err(IdentityError::AlreadyRegistered)
+        ));
+        assert!(identity
+            .register("u1other".to_string(), "other".to_string(), second, 1_002)
+            .is_ok());
+    }
+
+    #[test]
+    fn validates_display_names() {
+        for (name, valid) in [
+            ("ab", false),
+            ("alice", true),
+            ("Alice", false),
+            ("alice smith", false),
+            ("alice_1", true),
+            ("alice-1", true),
+            ("a1234567890123456789012345678901", true),
+            ("a12345678901234567890123456789012", false),
+        ] {
+            assert_eq!(validate_display_name(name).is_ok(), valid, "{name}");
+        }
     }
 }

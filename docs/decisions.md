@@ -55,3 +55,7 @@ Act after a configurable finality depth, default 10 on testnet and 6 on mainnet.
 ## D9. Addresses
 
 Board reply addresses must be unified addresses with a shielded receiver. Admin transfers accept any address that can receive a memo, which excludes transparent and TEX addresses. Both reject a UA with no shielded receiver.
+
+## D10. Validation boundary
+
+The wire handler validates the reply address with `wallet::parse_shielded_recipient` before calling `Identity::register`. The identity service validates the display name with `identity::validate_display_name`. The store enforces uniqueness. Internal callers and tests may call the identity service with already-validated input.

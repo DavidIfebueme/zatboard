@@ -48,7 +48,7 @@ D1. Transport. zingolib 8 for both the coordinator and the CLI, behind a `MemoTr
 
 D2. Identity. A challenge sent to the user's shielded mailbox, returned by the user to prove they can decrypt it, then an opaque session token. Rationale: memos carry no sender, and no shielded signature standard exists. This binds identity to a mailbox the user controls without inventing crypto.
 
-D3. Wire format, text-safe. The envelope is a 38-byte binary header plus a compact length-prefixed binary body, then base64url without padding, then sent as a UTF-8 memo. Rationale: zingolib's read path drops non-text memos, and a raw binary header with random ids is essentially never valid UTF-8. Base64 costs 4/3, so a 512-byte memo holds at most 384 raw bytes. Header 38 leaves 346 body bytes; the plan budgets 340. The body is a hand-written codec because no CBOR crate resolves offline and JSON escaping wastes the budget. `debug decode` and hex logs keep it inspectable. The raw-bytes read path (`wallet_transactions` outputs) is a v1.1 option, not a dependency.
+D3. Wire format, text-safe. The envelope is a 38-byte binary header plus a compact length-prefixed binary body, then base64url without padding, then sent as a UTF-8 memo. Rationale: zingolib's read path drops non-text memos, and a raw binary header with random ids is essentially never valid UTF-8. Base64 costs 4/3, so a 512-byte memo holds at most 384 raw bytes. Header 38 leaves 346 body bytes, and the response builder budgets 340. The body is a hand-written codec because no CBOR crate resolves offline and JSON escaping wastes the budget. `debug decode` and hex logs keep it inspectable. The raw-bytes read path (`wallet_transactions` outputs) is a v1.1 option, not a dependency.
 
 D4. Storage. SQLite with WAL, a normalized schema, a single writer task, and real transactions. Rationale: the current whole-tree rewrite loses deletions and can corrupt on crash.
 
@@ -116,18 +116,18 @@ enum Response {
 
 Database tables:
 
-- `users(id, reply_ua, display_name, is_admin, status, created_at)`, with `UNIQUE(reply_ua)` and `UNIQUE(display_name COLLATE NOCASE)`. Display names are 3 to 32 characters, `[a-z0-9_-]`. Re-registration from an active UA issues a challenge and rotates the token; it never creates a second row.
+- `users(id, reply_ua, display_name, is_admin, status, created_at)`, with `UNIQUE(reply_ua)` and `UNIQUE(display_name COLLATE NOCASE)`. Display names are 3 to 32 characters, `[a-z0-9_-]`. Re-registration from a known reply address is refused with an already-registered error and never creates a second row. `AuthRequest` is the recovery path, and existing sessions stay valid until expiry or revocation.
 - `sessions(token_hash, user_id, created_at, expires_at, revoked_at)`, unique `token_hash`.
 - `nodes(id, parent_id, name, kind, owner_id, content, visibility, created_at, updated_at)`, unique `(parent_id, name)`. `content` is at most 200 bytes in v1. `visibility` is `Private`, `MembersRead`, or `MembersWrite`.
 - `invites(code_hash, created_by, created_at, expires_at, used_by, used_at)`, unique `code_hash`.
 - `acl(node_id, user_id, can_read, can_write)`, primary key `(node_id, user_id)`.
 - `chats(id, node_id, user_id, body, created_at)`.
-- `inbound(txid, memo_key, height, block_hash, request_id, processed_at)`, unique `(txid, memo_key)`. `memo_key` is a 32-byte hash supplied by the transport: Zallet uses the output index, zingolib uses `SHA256(memo_text)`.
+- `inbound(txid, memo_key, height, block_hash, received_at, processed_at, text)`, unique `(txid, memo_key)`. `memo_key` is a 32-byte hash supplied by the transport: Zallet uses the output index, zingolib uses `SHA256(memo_text)`.
 - `outbox(id, user_id, request_id, txid, page, pages, payload, attempts, next_attempt, status, last_error)`.
 - `cursor(key, height, block_hash)`.
 - `audit(id, actor_id, action, target, at)`.
 
-Content limits: path at most 96 bytes, depth at most 6, name at most 32 bytes, content at most 200 bytes. These are chosen so a `Write` with a full path and full content still fits in 340 body bytes with binary codec overhead. v1.1 lifts them with chunked blobs.
+Content limits: path at most 96 bytes, depth at most 6, name at most 32 bytes, content at most 200 bytes. These are chosen so a `Write` with a full path and full content still fits in 340 body bytes with binary codec overhead, and every encoded envelope must fit the 346-byte frame limit. v1.1 lifts them with chunked blobs.
 
 ## 6. Protocol
 

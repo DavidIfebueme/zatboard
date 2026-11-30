@@ -28,7 +28,7 @@ CREATE TABLE IF NOT EXISTS users (
     reply_ua TEXT NOT NULL UNIQUE,
     display_name TEXT NOT NULL UNIQUE COLLATE NOCASE,
     is_admin INTEGER NOT NULL DEFAULT 0,
-    status TEXT NOT NULL,
+    status TEXT NOT NULL CHECK (status IN ('pending', 'active')),
     created_at INTEGER NOT NULL
 );
 CREATE TABLE IF NOT EXISTS sessions (
@@ -44,7 +44,8 @@ CREATE TABLE IF NOT EXISTS invites (
     created_at INTEGER NOT NULL,
     expires_at INTEGER NOT NULL,
     used_by INTEGER REFERENCES users(id),
-    used_at INTEGER
+    used_at INTEGER,
+    revoked_at INTEGER
 );
 CREATE TABLE IF NOT EXISTS challenges (
     challenge_hash BLOB PRIMARY KEY,
@@ -252,34 +253,30 @@ impl Store {
         &self,
         code_hash: [u8; 32],
         created_by: Option<i64>,
+        now: i64,
         expires_at: i64,
     ) -> Result<(), StoreError> {
         let connection = self.lock()?;
         connection
             .execute(
-                "INSERT INTO invites (code_hash, created_by, created_at, expires_at, used_by, used_at)
-                 VALUES (?1, ?2, ?3, ?4, NULL, NULL)",
-                params![code_hash.as_slice(), created_by, now(), expires_at],
+                "INSERT INTO invites (code_hash, created_by, created_at, expires_at, used_by, used_at, revoked_at)
+                 VALUES (?1, ?2, ?3, ?4, NULL, NULL, NULL)",
+                params![code_hash.as_slice(), created_by, now, expires_at],
             )
             .map_err(|error| StoreError::Write(error.to_string()))?;
         Ok(())
     }
 
-    pub fn redeem_invite(
-        &self,
-        code_hash: [u8; 32],
-        user_id: i64,
-        now: i64,
-    ) -> Result<bool, StoreError> {
+    pub fn revoke_invite(&self, code_hash: [u8; 32], now: i64) -> Result<(), StoreError> {
         let connection = self.lock()?;
-        let updated = connection
+        connection
             .execute(
-                "UPDATE invites SET used_by = ?2, used_at = ?3
-                 WHERE code_hash = ?1 AND used_at IS NULL AND expires_at > ?3",
-                params![code_hash.as_slice(), user_id, now],
+                "UPDATE invites SET revoked_at = ?2
+                 WHERE code_hash = ?1 AND used_at IS NULL AND revoked_at IS NULL",
+                params![code_hash.as_slice(), now],
             )
             .map_err(|error| StoreError::Write(error.to_string()))?;
-        Ok(updated == 1)
+        Ok(())
     }
 
     pub fn register_user(
@@ -296,7 +293,7 @@ impl Store {
         let usable: Option<i64> = transaction
             .query_row(
                 "SELECT 1 FROM invites
-                 WHERE code_hash = ?1 AND used_at IS NULL AND expires_at > ?2",
+                 WHERE code_hash = ?1 AND used_at IS NULL AND revoked_at IS NULL AND expires_at > ?2",
                 params![code_hash.as_slice(), now],
                 |row| row.get(0),
             )
@@ -536,13 +533,13 @@ fn now() -> i64 {
 }
 
 fn migrate(connection: &Connection) -> Result<(), StoreError> {
-    let columns = inbound_columns(connection)?;
-    if !columns.iter().any(|column| column == "processed_at") {
+    let inbound = table_columns(connection, "inbound")?;
+    if !inbound.iter().any(|column| column == "processed_at") {
         connection
             .execute("ALTER TABLE inbound ADD COLUMN processed_at INTEGER", [])
             .map_err(|error| StoreError::Migration(error.to_string()))?;
     }
-    if !columns.iter().any(|column| column == "text") {
+    if !inbound.iter().any(|column| column == "text") {
         connection
             .execute(
                 "ALTER TABLE inbound ADD COLUMN text TEXT NOT NULL DEFAULT ''",
@@ -550,12 +547,18 @@ fn migrate(connection: &Connection) -> Result<(), StoreError> {
             )
             .map_err(|error| StoreError::Migration(error.to_string()))?;
     }
+    let invites = table_columns(connection, "invites")?;
+    if !invites.iter().any(|column| column == "revoked_at") {
+        connection
+            .execute("ALTER TABLE invites ADD COLUMN revoked_at INTEGER", [])
+            .map_err(|error| StoreError::Migration(error.to_string()))?;
+    }
     Ok(())
 }
 
-fn inbound_columns(connection: &Connection) -> Result<Vec<String>, StoreError> {
+fn table_columns(connection: &Connection, table: &str) -> Result<Vec<String>, StoreError> {
     let mut statement = connection
-        .prepare("PRAGMA table_info(inbound)")
+        .prepare(&format!("PRAGMA table_info({table})"))
         .map_err(|error| StoreError::Migration(error.to_string()))?;
     let rows = statement
         .query_map([], |row| row.get::<_, String>(1))
@@ -711,7 +714,7 @@ mod tests {
                 .unwrap();
         }
         let store = Store::open(&path).unwrap();
-        store.create_invite([1; 32], None, 100).unwrap();
+        store.create_invite([1; 32], None, 10, 100).unwrap();
         let user_id = store.create_user("u1old", "olduser", false, 10).unwrap();
         assert_eq!(store.user_by_id(user_id).unwrap().unwrap().status, "active");
     }
@@ -719,21 +722,54 @@ mod tests {
     #[test]
     fn invites_are_single_use_and_expire() {
         let (_dir, _path, store) = open();
-        let first = store.create_user("u1first", "first", false, 10).unwrap();
-        let second = store.create_user("u1second", "second", false, 10).unwrap();
-        store.create_invite([1; 32], None, 200).unwrap();
-        assert!(store.redeem_invite([1; 32], first, 100).unwrap());
-        assert!(!store.redeem_invite([1; 32], second, 100).unwrap());
+        store.create_invite([1; 32], None, 10, 200).unwrap();
+        assert!(store
+            .register_user([1; 32], "u1first", "first", 100)
+            .is_ok());
+        assert!(matches!(
+            store.register_user([1; 32], "u1second", "second", 101),
+            Err(StoreError::InviteUnavailable)
+        ));
+        assert!(store.user_by_reply("u1second").unwrap().is_none());
 
-        store.create_invite([2; 32], None, 100).unwrap();
-        assert!(!store.redeem_invite([2; 32], first, 100).unwrap());
-        assert!(!store.redeem_invite([2; 32], first, 101).unwrap());
+        store.create_invite([2; 32], None, 10, 100).unwrap();
+        assert!(matches!(
+            store.register_user([2; 32], "u1late", "late", 101),
+            Err(StoreError::InviteUnavailable)
+        ));
+        assert!(store.user_by_reply("u1late").unwrap().is_none());
+    }
+
+    #[test]
+    fn revokes_an_invite() {
+        let (_dir, _path, store) = open();
+        store.create_invite([4; 32], None, 10, 200).unwrap();
+        store.revoke_invite([4; 32], 20).unwrap();
+        assert!(matches!(
+            store.register_user([4; 32], "u1revoked", "revoked", 30),
+            Err(StoreError::InviteUnavailable)
+        ));
+    }
+
+    #[test]
+    fn failed_user_insert_leaves_the_invite_redeemable() {
+        let (_dir, _path, store) = open();
+        store.create_invite([5; 32], None, 10, 200).unwrap();
+        store.register_user([5; 32], "u1one", "same", 100).unwrap();
+        store.create_invite([6; 32], None, 10, 200).unwrap();
+        assert!(matches!(
+            store.register_user([6; 32], "u1two", "same", 100),
+            Err(StoreError::Conflict)
+        ));
+        assert!(store
+            .register_user([6; 32], "u1three", "different", 100)
+            .is_ok());
     }
 
     #[test]
     fn register_user_refuses_an_unusable_invite_without_creating_a_user() {
         let (_dir, _path, store) = open();
-        store.create_invite([1; 32], None, 200).unwrap();
+        store.create_invite([1; 32], None, 10, 200).unwrap();
         let first = store
             .register_user([1; 32], "u1first", "first", 100)
             .unwrap();
@@ -742,7 +778,7 @@ mod tests {
             .is_err());
         assert!(store.user_by_reply("u1second").unwrap().is_none());
 
-        store.create_invite([2; 32], None, 100).unwrap();
+        store.create_invite([2; 32], None, 10, 100).unwrap();
         assert!(store.register_user([2; 32], "u1late", "late", 101).is_err());
         assert!(store.user_by_reply("u1late").unwrap().is_none());
 
@@ -755,7 +791,7 @@ mod tests {
     #[test]
     fn registered_users_are_pending_until_activation() {
         let (_dir, _path, store) = open();
-        store.create_invite([3; 32], None, 200).unwrap();
+        store.create_invite([3; 32], None, 10, 200).unwrap();
         let user_id = store
             .register_user([3; 32], "u1pending", "pending", 100)
             .unwrap();

@@ -288,6 +288,9 @@ impl Command {
                 writer.put_u8(*perm as u8);
             }
             Command::Page { request_id, page } => {
+                if *page == 0 {
+                    return Err(BodyError::InvalidPage(*page));
+                }
                 writer.put_u8(11);
                 writer.put_array(request_id);
                 writer.put_u8(*page);
@@ -366,10 +369,14 @@ impl Command {
                     perm,
                 })
             }
-            11 => Ok(Command::Page {
-                request_id: reader.take_array()?,
-                page: reader.take_u8()?,
-            }),
+            11 => {
+                let request_id = reader.take_array()?;
+                let page = reader.take_u8()?;
+                if page == 0 {
+                    return Err(BodyError::InvalidPage(page));
+                }
+                Ok(Command::Page { request_id, page })
+            }
             12 => Ok(Command::Whoami),
             13 => Ok(Command::Logout),
             other => Err(BodyError::UnknownCommand(other)),
@@ -541,6 +548,8 @@ pub enum BodyError {
     InvalidBool(u8),
     #[error("invalid optional marker {0}")]
     InvalidOption(u8),
+    #[error("invalid page {0}")]
+    InvalidPage(u8),
     #[error("string is not valid UTF-8")]
     InvalidUtf8,
     #[error("declared length {declared} exceeds {remaining} remaining bytes")]
@@ -642,7 +651,23 @@ mod tests {
             data: "b".repeat(200),
             force: true,
         });
-        assert!(body.encode().unwrap().len() <= 346);
+        assert_eq!(body.encode().unwrap().len(), 303);
+    }
+
+    #[test]
+    fn rejects_zero_pages_and_oversized_strings() {
+        let mut page = vec![TAG_COMMAND, 11];
+        page.extend_from_slice(&[7; 16]);
+        page.push(0);
+        assert_eq!(Body::decode(&page), Err(BodyError::InvalidPage(0)));
+
+        let oversized = Body::Command(Command::Ls {
+            path: "a".repeat(65_536),
+        });
+        assert!(matches!(
+            oversized.encode(),
+            Err(BodyError::StringTooLong { .. })
+        ));
     }
 
     #[test]
