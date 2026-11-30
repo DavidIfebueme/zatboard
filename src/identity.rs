@@ -59,6 +59,9 @@ impl Identity {
         if self.store.user_by_reply(&reply_ua)?.is_some() {
             return Err(IdentityError::AlreadyRegistered);
         }
+        if self.store.user_by_name(&display_name)?.is_some() {
+            return Err(IdentityError::DisplayNameTaken);
+        }
         let code = normalize_invite(&invite)?;
         let user_id =
             match self
@@ -192,6 +195,8 @@ pub enum IdentityError {
     InvalidName,
     #[error("reply address is already registered")]
     AlreadyRegistered,
+    #[error("display name is already in use")]
+    DisplayNameTaken,
     #[error("unknown reply address")]
     UnknownUser,
     #[error("invalid or expired challenge")]
@@ -353,7 +358,7 @@ mod tests {
         let second = identity.issue_invite(None, INVITE_TTL_DAYS, 1_000).unwrap();
         assert!(matches!(
             identity.register("u1other".to_string(), "alice".to_string(), second, 1_001),
-            Err(IdentityError::Store(StoreError::Conflict))
+            Err(IdentityError::DisplayNameTaken)
         ));
 
         assert!(matches!(

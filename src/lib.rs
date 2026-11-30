@@ -2,6 +2,7 @@ pub mod body;
 pub mod config;
 pub mod cursor;
 pub mod envelope;
+pub mod handler;
 pub mod identity;
 pub mod ingest;
 pub mod store;

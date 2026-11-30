@@ -9,6 +9,8 @@
 - Add the zingolib wallet bootstrap and the coordinator init, address, balance, sync, seed, and transfer commands.
 - Add the zingolib transport adapter and the block-hash cursor check. Each transport send now carries one memo.
 - Add the persistent ingest cursor, inbound dedupe, the indexer protocol gate, and the coordinator poll command.
+- Add the wire handler, invite admin commands, rate limits, request response cache, and the live register/auth/whoami test.
+- Sync before every transport send so transactions are not built against a stale chain tip.
 
 ## 0.1.0 - 2026-02-17
 

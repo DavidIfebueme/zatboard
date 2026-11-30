@@ -223,17 +223,28 @@ impl MemoTransport for ZingolibTransport {
         }])
         .map_err(|error| TransportError::Send(format!("{error:?}")))?;
         let mut client = self.client.lock().await;
+        let sync = client
+            .sync_to_tip_and_await()
+            .await
+            .map_err(|error| TransportError::Indexer(format!("{error:?}")))?;
+        client
+            .flush()
+            .await
+            .map_err(|error| TransportError::Indexer(format!("{error:?}")))?;
+        secure_wallet(&client.wallet_path())
+            .map_err(|error| TransportError::Send(format!("{error:?}")))?;
+        *self.synced_height.lock().await = Some(sync.sync_end_height.into());
         let reports = client
             .quick_send_reported(request, AccountId::ZERO, true)
             .await
-            .map_err(|error| TransportError::Send(error.to_string()))?;
+            .map_err(|error| TransportError::Send(format!("{error:?}")))?;
         let txid = TxId(reports.first().txid.to_string());
         client
             .flush()
             .await
-            .map_err(|error| TransportError::Send(error.to_string()))?;
+            .map_err(|error| TransportError::Send(format!("{error:?}")))?;
         secure_wallet(&client.wallet_path())
-            .map_err(|error| TransportError::Send(error.to_string()))?;
+            .map_err(|error| TransportError::Send(format!("{error:?}")))?;
         Ok(txid)
     }
 }
