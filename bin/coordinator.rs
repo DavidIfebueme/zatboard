@@ -2,8 +2,12 @@ use std::collections::BTreeMap;
 use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use zatboard::config::CoordinatorConfig;
+use zatboard::ingest::{Ingest, IngestConfig};
+use zatboard::store::Store;
 use zatboard::wallet::Wallet;
+use zatboard::zingolib_transport::ZingolibTransport;
 use zcash_address::ZcashAddress;
 use zingolib::config::{ChainType, DEFAULT_WALLET_NAME};
 
@@ -24,6 +28,7 @@ async fn run() -> Result<(), String> {
         "sync" => sync(&args[1..]).await,
         "seed" => seed(&args[1..]).await,
         "transfer" => transfer(&args[1..]).await,
+        "poll" => poll(&args[1..]).await,
         "help" | "--help" | "-h" => {
             usage();
             Ok(())
@@ -75,6 +80,7 @@ async fn init(args: &[String]) -> Result<(), String> {
         data_dir: data_dir.clone(),
         indexer,
         chain,
+        ..CoordinatorConfig::default()
     }
     .save(&config_path)
     .map_err(|error| error.to_string())?;
@@ -130,6 +136,31 @@ async fn seed(args: &[String]) -> Result<(), String> {
             .await
             .map_err(|error| error.to_string())?
     );
+    Ok(())
+}
+
+async fn poll(args: &[String]) -> Result<(), String> {
+    let flags = flags(args, &["--config"])?;
+    let config = load_config(&flags)?;
+    let transport = ZingolibTransport::open(&config.data_dir, &config.indexer, config.chain)
+        .await
+        .map_err(|error| error.to_string())?;
+    let store =
+        Store::open(&config.data_dir.join("zatboard.db")).map_err(|error| error.to_string())?;
+    let mut ingest = Ingest::new(
+        Arc::new(transport),
+        store,
+        IngestConfig {
+            finality_depth: config.finality_depth,
+            rescan_depth: config.rescan_depth,
+        },
+    );
+    for memo in ingest.poll().await.map_err(|error| error.to_string())? {
+        println!(
+            "txid={} height={} memo={}",
+            memo.txid, memo.height, memo.text
+        );
+    }
     Ok(())
 }
 
@@ -228,6 +259,7 @@ fn usage() {
     println!("  zatboard-coordinator sync [--config FILE]");
     println!("  zatboard-coordinator seed [--config FILE]");
     println!("  zatboard-coordinator transfer --to ADDRESS --zats N [--config FILE]");
+    println!("  zatboard-coordinator poll [--config FILE]");
 }
 
 #[cfg(test)]
