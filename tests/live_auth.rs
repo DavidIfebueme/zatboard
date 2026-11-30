@@ -209,7 +209,7 @@ async fn registers_authenticates_and_reports_whoami() {
         .await
         .expect("coordinator address");
 
-    let display_name = format!("live{}", now_seconds() % 1_000_000);
+    let display_name = format!("live{}", now_seconds());
     let register_id = next_id();
     let register = request(
         Kind::Register,
