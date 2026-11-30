@@ -1,0 +1,67 @@
+name: zatboard
+
+services:
+  coordinator:
+    build:
+      context: .
+    image: ghcr.io/davidifebueme/zatboard:latest
+    profiles: ["public-indexer"]
+    command: ["sh", "-c", "while true; do zatboard-coordinator poll --config /etc/zatboard/coordinator.conf; sleep 30; done"]
+    restart: unless-stopped
+    user: "${ZATBOARD_UID:-10001}:${ZATBOARD_GID:-10001}"
+    read_only: true
+    cap_drop: ["ALL"]
+    security_opt: ["no-new-privileges:true"]
+    tmpfs: ["/tmp"]
+    environment:
+      HOME: /var/lib/zatboard
+    working_dir: /var/lib/zatboard
+    volumes:
+      - ./config-public:/etc/zatboard
+      - ./data-public:/var/lib/zatboard
+    healthcheck:
+      test: ["CMD", "zatboard-coordinator", "address", "--config", "/etc/zatboard/coordinator.conf"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 60s
+
+  coordinator-zebra:
+    build:
+      context: .
+    image: ghcr.io/davidifebueme/zatboard:latest
+    profiles: ["self-hosted"]
+    command: ["sh", "-c", "while true; do zatboard-coordinator poll --config /etc/zatboard/coordinator.conf; sleep 30; done"]
+    restart: unless-stopped
+    user: "${ZATBOARD_UID:-10001}:${ZATBOARD_GID:-10001}"
+    read_only: true
+    cap_drop: ["ALL"]
+    security_opt: ["no-new-privileges:true"]
+    tmpfs: ["/tmp"]
+    environment:
+      HOME: /var/lib/zatboard
+    working_dir: /var/lib/zatboard
+    depends_on:
+      zebra:
+        condition: service_started
+    volumes:
+      - ./config-zebra:/etc/zatboard
+      - ./data-zebra:/var/lib/zatboard
+    healthcheck:
+      test: ["CMD", "zatboard-coordinator", "address", "--config", "/etc/zatboard/coordinator.conf"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 60s
+
+  zebra:
+    image: zfnd/zebra:7.0.0
+    profiles: ["self-hosted"]
+    command: ["zebrad", "-c", "/etc/zebra/zebrad.toml", "start"]
+    restart: unless-stopped
+    volumes:
+      - zebra-state:/var/lib/zebra
+      - ./docker/zebra.toml:/etc/zebra/zebrad.toml:ro
+
+volumes:
+  zebra-state:

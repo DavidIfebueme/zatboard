@@ -1,0 +1,40 @@
+[Unit]
+Description=ZatBoard coordinator poll
+Documentation=https://github.com/DavidIfebueme/zatboard/blob/master/docs/run-a-board.md
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+User=zatboard
+Group=zatboard
+Environment=HOME=/var/lib/zatboard
+WorkingDirectory=/var/lib/zatboard
+ExecStart=/usr/local/bin/zatboard-coordinator poll --config /etc/zatboard/coordinator.conf
+TimeoutStartSec=600
+UMask=0077
+StateDirectory=zatboard
+StateDirectoryMode=0700
+NoNewPrivileges=true
+PrivateTmp=true
+PrivateDevices=true
+ProtectSystem=strict
+ProtectHome=true
+ProtectClock=true
+ProtectHostname=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+ProtectProc=invisible
+ProcSubset=pid
+ReadWritePaths=/var/lib/zatboard
+ReadOnlyPaths=/etc/zatboard
+CapabilityBoundingSet=
+AmbientCapabilities=
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX AF_NETLINK
+RestrictNamespaces=true
+RestrictRealtime=true
+RestrictSUIDSGID=true
+LockPersonality=true
+MemoryDenyWriteExecute=true
+SystemCallArchitectures=native

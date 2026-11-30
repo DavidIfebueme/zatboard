@@ -6,4 +6,9 @@
 
 /coordinator.conf
 
+/config-public
+/config-zebra
+/data-public
+/data-zebra
+
 *.seed

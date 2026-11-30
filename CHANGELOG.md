@@ -3,17 +3,22 @@
 ## Unreleased
 
 ### Changed
-- Start the v0.2 rewrite. The 0.1.0 client and coordinator are removed.
-- Add the framed envelope codec and the memo transport boundary.
-- Pin the Rust toolchain, commit the lockfile, and add CI.
-- Add the zingolib wallet bootstrap and the coordinator init, address, balance, sync, seed, and transfer commands.
-- Add the zingolib transport adapter and the block-hash cursor check. Each transport send now carries one memo.
-- Add the persistent ingest cursor, inbound dedupe, the indexer protocol gate, and the coordinator poll command.
-- Add the wire handler, invite admin commands, rate limits, request response cache, and the live register/auth/whoami test.
-- Sync before every transport send so transactions are not built against a stale chain tip.
+- Rewrite the project for v0.2. The 0.1.0 client and coordinator are removed and the 0.1.0 release is unsupported.
+- Replace the JSON message path with a framed binary envelope carried in a 512-byte memo.
+- Add the zingolib transport, the durable ingest cursor, the finality check, and the reorg rescan.
+- Add invite-only registration, mailbox challenge auth, hashed tokens and invites, and rate limits.
+- Add the coordinator wallet, transfer, invite create, invite revoke, doctor, invite list, user list, and user ban commands.
 - Add filesystem nodes, ancestor ACLs, admin bootstrap, and the ls, cat, mkdir, write, rm, chmod, grant, and revoke dispatch.
-- Extend the live auth test with mkdir, write, ls, and cat.
 - Add response paging, the persistent outbox with retries, the balance floor, and chat history.
+- Require confirmation before a transfer.
+- Add the operations guide, threat model, Docker and systemd scaffolding, config example, and release workflow.
+- Add the contributor and security policies.
+
+### Planned for 0.2.0
+- The user CLI for init, join, login, ls, cat, write, chat, and history.
+- A health endpoint and structured logs.
+- The monthly fee ceiling and per-send fee accounting.
+- A 72-hour testnet soak before mainnet.
 
 ## 0.1.0 - 2026-02-17
 
