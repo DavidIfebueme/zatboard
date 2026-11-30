@@ -65,8 +65,8 @@ jobs:
           mkdir -p dist
           tar -C "target/${{ matrix.target }}/release" -czf "dist/zatboard-${{ github.ref_name }}-${{ matrix.name }}.tar.gz" zatboard
           tar -C "target/${{ matrix.target }}/release" -czf "dist/zatboard-coordinator-${{ github.ref_name }}-${{ matrix.name }}.tar.gz" zatboard-coordinator
-          shasum -a 256 "dist/zatboard-${{ github.ref_name }}-${{ matrix.name }}.tar.gz" > "dist/zatboard-${{ github.ref_name }}-${{ matrix.name }}.tar.gz.sha256"
-          shasum -a 256 "dist/zatboard-coordinator-${{ github.ref_name }}-${{ matrix.name }}.tar.gz" > "dist/zatboard-coordinator-${{ github.ref_name }}-${{ matrix.name }}.tar.gz.sha256"
+          (cd dist && shasum -a 256 "zatboard-${{ github.ref_name }}-${{ matrix.name }}.tar.gz" > "zatboard-${{ github.ref_name }}-${{ matrix.name }}.tar.gz.sha256")
+          (cd dist && shasum -a 256 "zatboard-coordinator-${{ github.ref_name }}-${{ matrix.name }}.tar.gz" > "zatboard-coordinator-${{ github.ref_name }}-${{ matrix.name }}.tar.gz.sha256")
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
           name: zatboard-${{ matrix.name }}

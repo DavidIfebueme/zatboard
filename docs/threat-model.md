@@ -101,11 +101,11 @@ Controls:
 - No reply to an unknown token. This is the main control and it is shipped.
 - A daily challenge budget for registration.
 - A per-user hourly command limit.
-- A balance floor that stops sends when the wallet is low. Planned.
+- A balance floor that stops sends when the wallet is low. Shipped.
 - A monthly fee ceiling. Planned.
-- Fee accounting per reply in an outbox. Planned.
+- A persistent outbox with retries. Shipped. Fee accounting per reply. Planned.
 
-The current tree has the first three. It does not have the floor, the ceiling, or the outbox, so an operator must watch the balance.
+The current tree has the floor and the outbox. It does not have the monthly ceiling or per-send fee accounting, so an operator must watch the balance.
 
 Residual risk: a compromised member token can spend up to the hourly limit until the token is revoked or the balance runs out.
 
@@ -159,7 +159,7 @@ Residual risk: a reorg deeper than the rescan window, or a memo that vanishes af
 
 The sender pays each transaction. A member pays for command memos. The coordinator pays for replies, challenges, and tokens.
 
-The invite gate limits who can cause replies. Quotas limit how often. The balance floor and monthly ceiling are planned and not in this tree. Until they land, an operator must alert on the balance and keep the wallet small.
+The invite gate limits who can cause replies. Quotas limit how often. The balance floor is in this tree. The monthly ceiling and per-send fee accounting are planned. Until they land, an operator must alert on the balance and keep the wallet small.
 
 ### Malformed input
 

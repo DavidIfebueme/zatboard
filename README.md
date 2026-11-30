@@ -21,7 +21,7 @@ ZatBoard is a filesystem-style bulletin board and chat that runs over Zcash shie
 
 The v0.2 rewrite is in progress. Testnet first, mainnet only after the Phase 7 soak.
 
-The coordinator in this tree ships wallet bootstrap, indexer checks, invite creation, listing, and revocation, user listing, banning, and unbanning, register, auth, logout, whoami, ingest, `poll`, `doctor`, `transfer` with a confirmation gate, the filesystem commands (`mkdir`, `write`, `ls`, `cat`, `rm`, `chmod`, `grant`, `revoke`), and `admin init`. The user CLI is the Phase 5 surface. The quickstarts below describe the v0.2 release surface and mark the commands that are not here yet.
+The coordinator in this tree ships wallet bootstrap, indexer checks, invite creation, listing, and revocation, user listing, banning, and unbanning, register, auth, logout, whoami, ingest, `poll`, `doctor`, `transfer` with a confirmation gate, the filesystem commands (`mkdir`, `write`, `ls`, `cat`, `rm`, `chmod`, `grant`, `revoke`), and `admin init`. The user CLI ships `init`, `join`, `login`, `logout`, `boards add|list|use`, `status`, the filesystem and chat commands, and `whoami`.
 
 Pending before 0.2.0 is complete:
 
@@ -36,7 +36,7 @@ The 0.1.0 release on crates.io does not work. Do not install it.
 
 ## Architecture
 
-- CLI. Embeds zingolib, keeps a wallet per machine, and stores one file per board in `~/.zatboard/boards/<name>.conf` with mode 0600. The file holds `address`, `reply`, `token`, and `protocol` keys. The CLI is the Phase 5 surface.
+- CLI. Embeds zingolib, keeps a wallet per machine, and stores one file per board in `~/.zatboard/boards/<name>.conf` with mode 0600. The file holds `address`, `reply`, `token`, and `protocol` keys.
 - Coordinator. A separate process with its own zingolib wallet, a SQLite database in WAL mode, a single writer, and a durable ingest cursor. `poll` runs one ingest cycle. Run it from a timer or a loop.
 - Transport. zingolib 8.0.0 for both roles, behind the `MemoTransport` trait. The coordinator syncs before every send so a transaction is not built against a stale tip.
 - Indexer options. zingolib speaks the lightwalletd gRPC protocol, so any compatible server works:
@@ -139,7 +139,7 @@ Run the coordinator. `poll` is one cycle, not a daemon. Use the systemd timer or
 zatboard-coordinator poll --config "$HOME/zatboard/coordinator.conf"
 ```
 
-Run `doctor` to check the config, wallet sync, indexer protocol, balance, and database integrity in one pass.
+Run `doctor` to check the config, wallet sync, indexer protocol, synced height, balance, and database integrity in one pass.
 
 ```sh
 zatboard-coordinator doctor --config "$HOME/zatboard/coordinator.conf"
@@ -154,20 +154,20 @@ sqlite3 "$HOME/zatboard/zatboard.db" ".backup '$HOME/zatboard-backup/zatboard.db
 
 ## User quickstart
 
-This is the intended Phase 5 surface. The user CLI in this tree is a scaffold and exits with a message.
+The user CLI embeds zingolib and keeps one file per board.
 
 ```sh
 zatboard init
-zatboard join 'zatboard://join?name=My%20Board&address=u1...&v=1&invite=ABCD-EFGH-JK'
-zatboard login
-zatboard ls /
-zatboard cat /board/hello.txt
-zatboard write /board/hello.txt --content "hello"
-zatboard chat /board "hello"
-zatboard history /board --limit 20
+zatboard join 'zatboard://join?name=demo&address=u1...&v=1&invite=ABCD-EFGH-JK'
+zatboard login --board demo
+zatboard ls --path / --board demo
+zatboard cat --path /board/hello.txt --board demo
+zatboard write --path /board/hello.txt --data "hello" --board demo
+zatboard chat --path /board --text "hello" --board demo
+zatboard history --path /board --limit 20 --board demo
 ```
 
-The command names come from the plan. The flag spelling shown here is the intended surface and may change until Phase 5 lands.
+The flag spelling above matches the shipped CLI.
 
 A user needs a funded wallet too. The user pays the fee for every command memo. The CLI shows the balance and a funding hint when a send fails.
 
@@ -228,7 +228,7 @@ The live testnet test is ignored by default. Set `ZATBOARD_CLIENT_CONFIG` and `Z
 ## Documentation
 
 - `docs/plan.md`: scope, phases, effort, and risks.
-- `docs/decisions.md`: D1 to D12.
+- `docs/decisions.md`: D1 to D14.
 - `docs/protocol.md`: envelope, body, commands, and paging.
 - `docs/engineering.md`: comments, tests, and workflow rules.
 - `docs/run-a-board.md`: install, operate, back up, upgrade, and recover.

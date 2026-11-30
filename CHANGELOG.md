@@ -15,11 +15,11 @@
 - Add filesystem nodes, ancestor ACLs, admin bootstrap, and the ls, cat, mkdir, write, rm, chmod, grant, and revoke dispatch.
 - Add response paging, the persistent outbox with retries, the balance floor, and chat history.
 - Require confirmation before a transfer.
+- Add the user CLI for init, join, login, logout, boards, status, ls, cat, write, mkdir, rm, chmod, grant, revoke, chat, history, and whoami.
 - Add the operations guide, threat model, Docker and systemd scaffolding, config example, and release workflow.
 - Add the contributor and security policies.
 
 ### Planned for 0.2.0
-- The user CLI for init, join, login, ls, cat, write, chat, and history.
 - A health endpoint and structured logs.
 - The monthly fee ceiling and per-send fee accounting.
 - A 72-hour testnet soak before mainnet.

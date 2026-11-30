@@ -1,6 +1,6 @@
 # Running a board
 
-This guide takes a new operator from source to a running testnet board. It covers the coordinator only. The member CLI is the Phase 5 surface.
+This guide takes a new operator from source to a running testnet board. It covers the coordinator and the member CLI.
 
 ## Before you start
 
@@ -110,7 +110,7 @@ Public endpoints can rate-limit or go down. Keep a second URL ready. Changing th
 
 ### Zebra 7 with its gRPC server
 
-Zebra 7 includes a lightwalletd-compatible gRPC server. Set `rpc.lightwalletd_listen_addr` in `zebrad.toml`:
+Zebra 7 includes a lightwalletd-compatible gRPC server. This example is for a bare-metal Zebra install. The compose profile uses the image's own cache directory. Set `rpc.lightwalletd_listen_addr` in `zebrad.toml`:
 
 ```toml
 [network]
@@ -187,7 +187,7 @@ export ZATBOARD_GID=$(id -g)
 Initialize through compose before the first start. The `run` command overrides the service command:
 
 ```sh
-docker compose --profile public-indexer run --rm coordinator \
+docker compose --profile public-indexer run --rm --entrypoint zatboard-coordinator coordinator \
   init --data-dir /var/lib/zatboard \
   --config /etc/zatboard/coordinator.conf \
   --indexer https://testnet.zec.rocks:443 \
@@ -204,7 +204,7 @@ docker compose logs -f zebra
 Then initialize against the Zebra gRPC address:
 
 ```sh
-docker compose --profile self-hosted run --rm coordinator-zebra \
+docker compose --profile self-hosted run --rm --entrypoint zatboard-coordinator coordinator-zebra \
   init --data-dir /var/lib/zatboard \
   --config /etc/zatboard/coordinator.conf \
   --indexer http://zebra:9067 \
@@ -448,7 +448,7 @@ zatboard-coordinator balance --config /etc/zatboard/coordinator.conf
 
 Send more TAZ to the board address. On testnet, 0.1 to 0.5 TAZ is plenty for a small board. On mainnet, size the balance against 10,000 zats per reply and the number of replies you expect per month.
 
-This tree has no automatic balance floor and no monthly fee ceiling. The plan adds both before mainnet. Until then, watch the balance and set an external alert on the address.
+This tree has an automatic balance floor. It has no monthly fee ceiling and no per-send fee accounting. The plan adds both before mainnet. Until then, watch the balance and set an external alert on the address.
 
 ### Indexer outage
 
@@ -470,7 +470,7 @@ A member who loses the session file or lets the token expire runs:
 zatboard login
 ```
 
-The CLI sends an auth request with the member's reply address. The coordinator issues a fresh challenge to that address. The member returns it and gets a new 30 day token. Existing sessions stay valid until they expire or are revoked. This command is the Phase 5 surface.
+The CLI sends an auth request with the member's reply address. The coordinator issues a fresh challenge to that address. The member returns it and gets a new 30 day token. Existing sessions stay valid until they expire or are revoked.
 
 If the member lost the reply wallet, the address cannot answer the challenge. The admin has to issue a new invite for a new address and run `user ban ID|NAME` on the old identity. Do not edit the database by hand while the coordinator runs.
 
