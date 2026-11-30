@@ -98,6 +98,27 @@ CREATE TABLE IF NOT EXISTS acl (
     can_write INTEGER NOT NULL,
     PRIMARY KEY (node_id, user_id)
 );
+CREATE TABLE IF NOT EXISTS outbox (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    user_id INTEGER NOT NULL REFERENCES users(id),
+    request_id BLOB NOT NULL,
+    page INTEGER NOT NULL,
+    pages INTEGER NOT NULL,
+    text TEXT NOT NULL,
+    status TEXT NOT NULL CHECK (status IN ('queued', 'sent')),
+    attempts INTEGER NOT NULL DEFAULT 0,
+    created_at INTEGER NOT NULL,
+    sent_at INTEGER,
+    UNIQUE (user_id, request_id, page)
+);
+CREATE TABLE IF NOT EXISTS chats (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    node_id INTEGER NOT NULL REFERENCES nodes(id) ON DELETE CASCADE,
+    user_id INTEGER NOT NULL REFERENCES users(id),
+    body TEXT NOT NULL,
+    created_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS chats_node_created ON chats (node_id, created_at, id);
 ";
 
 const USER_COLUMNS: &str = "id, reply_ua, display_name, is_admin, status";
@@ -205,6 +226,30 @@ pub struct NewNode<'a> {
     pub visibility: Visibility,
     pub content: Option<&'a str>,
     pub now: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PageText {
+    pub page: u8,
+    pub pages: u8,
+    pub text: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OutboxPage {
+    pub id: i64,
+    pub user_id: i64,
+    pub request_id: [u8; 16],
+    pub page: u8,
+    pub pages: u8,
+    pub text: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ChatLine {
+    pub created_at: i64,
+    pub display_name: String,
+    pub body: String,
 }
 
 impl Store {
@@ -652,6 +697,201 @@ impl Store {
         Ok(())
     }
 
+    pub fn queue_pages(
+        &self,
+        user_id: i64,
+        request_id: [u8; 16],
+        pages: &[PageText],
+        now: i64,
+    ) -> Result<(), StoreError> {
+        let mut connection = self.lock()?;
+        let transaction = connection
+            .transaction()
+            .map_err(|error| StoreError::Write(error.to_string()))?;
+        insert_pages(&transaction, user_id, request_id, pages, now)?;
+        transaction
+            .commit()
+            .map_err(|error| StoreError::Write(error.to_string()))
+    }
+
+    pub fn queue_response(
+        &self,
+        user_id: i64,
+        request_id: [u8; 16],
+        pages: &[PageText],
+        now: i64,
+    ) -> Result<(), StoreError> {
+        let first = pages
+            .first()
+            .ok_or_else(|| StoreError::Write("response has no pages".to_string()))?;
+        let mut connection = self.lock()?;
+        let transaction = connection
+            .transaction()
+            .map_err(|error| StoreError::Write(error.to_string()))?;
+        insert_pages(&transaction, user_id, request_id, pages, now)?;
+        transaction
+            .execute(
+                "INSERT INTO responses (user_id, request_id, response, created_at)
+                 VALUES (?1, ?2, ?3, ?4)
+                 ON CONFLICT(user_id, request_id) DO UPDATE SET
+                     response = excluded.response,
+                     created_at = excluded.created_at",
+                params![user_id, request_id.as_slice(), first.text, now],
+            )
+            .map_err(|error| StoreError::Write(error.to_string()))?;
+        transaction
+            .commit()
+            .map_err(|error| StoreError::Write(error.to_string()))
+    }
+
+    pub fn outbox_pages(
+        &self,
+        user_id: i64,
+        request_id: [u8; 16],
+    ) -> Result<Vec<OutboxPage>, StoreError> {
+        let connection = self.lock()?;
+        let mut statement = connection
+            .prepare(
+                "SELECT id, user_id, request_id, page, pages, text
+                 FROM outbox
+                 WHERE user_id = ?1 AND request_id = ?2
+                 ORDER BY page",
+            )
+            .map_err(|error| StoreError::Read(error.to_string()))?;
+        let rows = statement
+            .query_map(params![user_id, request_id.as_slice()], outbox_from_row)
+            .map_err(|error| StoreError::Read(error.to_string()))?;
+        let mut pages = Vec::new();
+        for row in rows {
+            pages.push(row.map_err(|error| StoreError::Read(error.to_string()))?);
+        }
+        Ok(pages)
+    }
+
+    pub fn queued_outbox(&self) -> Result<Vec<OutboxPage>, StoreError> {
+        let connection = self.lock()?;
+        let mut statement = connection
+            .prepare(
+                "SELECT id, user_id, request_id, page, pages, text
+                 FROM outbox
+                 WHERE status = 'queued'
+                 ORDER BY id",
+            )
+            .map_err(|error| StoreError::Read(error.to_string()))?;
+        let rows = statement
+            .query_map([], outbox_from_row)
+            .map_err(|error| StoreError::Read(error.to_string()))?;
+        let mut pages = Vec::new();
+        for row in rows {
+            pages.push(row.map_err(|error| StoreError::Read(error.to_string()))?);
+        }
+        Ok(pages)
+    }
+
+    pub fn requeue_page(
+        &self,
+        user_id: i64,
+        request_id: [u8; 16],
+        page: u8,
+    ) -> Result<bool, StoreError> {
+        let connection = self.lock()?;
+        let updated = connection
+            .execute(
+                "UPDATE outbox SET status = 'queued', sent_at = NULL
+                 WHERE user_id = ?1 AND request_id = ?2 AND page = ?3",
+                params![user_id, request_id.as_slice(), i64::from(page)],
+            )
+            .map_err(|error| StoreError::Write(error.to_string()))?;
+        Ok(updated == 1)
+    }
+
+    pub fn mark_sent(&self, id: i64) -> Result<(), StoreError> {
+        let connection = self.lock()?;
+        connection
+            .execute(
+                "UPDATE outbox
+                 SET status = 'sent', attempts = attempts + 1, sent_at = ?2
+                 WHERE id = ?1 AND status = 'queued'",
+                params![id, now()],
+            )
+            .map_err(|error| StoreError::Write(error.to_string()))?;
+        Ok(())
+    }
+
+    pub fn record_attempt(&self, id: i64) -> Result<(), StoreError> {
+        let connection = self.lock()?;
+        connection
+            .execute(
+                "UPDATE outbox SET attempts = attempts + 1 WHERE id = ?1",
+                [id],
+            )
+            .map_err(|error| StoreError::Write(error.to_string()))?;
+        Ok(())
+    }
+
+    pub fn pending_outbox(&self) -> Result<u32, StoreError> {
+        let connection = self.lock()?;
+        let count: i64 = connection
+            .query_row(
+                "SELECT COUNT(*) FROM outbox WHERE status = 'queued'",
+                [],
+                |row| row.get(0),
+            )
+            .map_err(|error| StoreError::Read(error.to_string()))?;
+        Ok(u32::try_from(count).unwrap_or(u32::MAX))
+    }
+
+    pub fn add_chat(
+        &self,
+        node_id: i64,
+        user_id: i64,
+        body: &str,
+        now: i64,
+    ) -> Result<(), StoreError> {
+        let connection = self.lock()?;
+        connection
+            .execute(
+                "INSERT INTO chats (node_id, user_id, body, created_at) VALUES (?1, ?2, ?3, ?4)",
+                params![node_id, user_id, body, now],
+            )
+            .map_err(|error| StoreError::Write(error.to_string()))?;
+        Ok(())
+    }
+
+    pub fn history(
+        &self,
+        node_id: i64,
+        limit: u32,
+        before: Option<i64>,
+    ) -> Result<Vec<ChatLine>, StoreError> {
+        let connection = self.lock()?;
+        let mut statement = connection
+            .prepare(
+                "SELECT chats.created_at, users.display_name, chats.body
+                 FROM chats JOIN users ON users.id = chats.user_id
+                 WHERE chats.node_id = ?1
+                   AND (?2 IS NULL OR chats.created_at < ?2)
+                 ORDER BY chats.created_at DESC, chats.id DESC
+                 LIMIT ?3",
+            )
+            .map_err(|error| StoreError::Read(error.to_string()))?;
+        let rows = statement
+            .query_map(params![node_id, before, i64::from(limit)], |row| {
+                Ok(ChatLine {
+                    created_at: row.get(0)?,
+                    display_name: row.get(1)?,
+                    body: row.get(2)?,
+                })
+            })
+            .map_err(|error| StoreError::Read(error.to_string()))?;
+        let mut lines = Vec::new();
+        for row in rows {
+            lines.push(row.map_err(|error| StoreError::Read(error.to_string()))?);
+        }
+        lines.reverse();
+        Ok(lines)
+    }
+
     pub fn has_capacity(&self, key: &str, window: i64, limit: u32) -> Result<bool, StoreError> {
         let connection = self.lock()?;
         let count: Option<i64> = connection
@@ -986,6 +1226,49 @@ fn user_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<User> {
         is_admin: row.get::<_, i64>(3)? != 0,
         status: row.get(4)?,
     })
+}
+
+fn outbox_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<OutboxPage> {
+    let request_id: Vec<u8> = row.get(2)?;
+    let request_id = request_id.as_slice().try_into().map_err(|_| {
+        rusqlite::Error::InvalidColumnType(2, "request_id".to_string(), rusqlite::types::Type::Blob)
+    })?;
+    Ok(OutboxPage {
+        id: row.get(0)?,
+        user_id: row.get(1)?,
+        request_id,
+        page: u8::try_from(row.get::<_, i64>(3)?).unwrap_or(u8::MAX),
+        pages: u8::try_from(row.get::<_, i64>(4)?).unwrap_or(u8::MAX),
+        text: row.get(5)?,
+    })
+}
+
+fn insert_pages(
+    transaction: &rusqlite::Transaction<'_>,
+    user_id: i64,
+    request_id: [u8; 16],
+    pages: &[PageText],
+    now: i64,
+) -> Result<(), StoreError> {
+    for page in pages {
+        transaction
+            .execute(
+                "INSERT INTO outbox
+                     (user_id, request_id, page, pages, text, status, attempts, created_at, sent_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, 'queued', 0, ?6, NULL)
+                 ON CONFLICT(user_id, request_id, page) DO NOTHING",
+                params![
+                    user_id,
+                    request_id.as_slice(),
+                    i64::from(page.page),
+                    i64::from(page.pages),
+                    page.text,
+                    now
+                ],
+            )
+            .map_err(|error| StoreError::Write(error.to_string()))?;
+    }
+    Ok(())
 }
 
 fn node_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Node> {

@@ -8,6 +8,7 @@ pub const MAX_CONTENT_BYTES: usize = 200;
 
 const EMPTY_DIRECTORY: &str = "(empty directory)";
 const EMPTY_FILE: &str = "(empty file)";
+const EMPTY_HISTORY: &str = "(no messages)";
 
 #[derive(Clone)]
 pub struct Fs {
@@ -242,6 +243,56 @@ impl Fs {
         self.store
             .audit(Some(user.id), "fs.rm", Some(&path.display()), now)?;
         Ok("removed".to_string())
+    }
+
+    pub fn chat(&self, user: &User, path: &str, text: &str, now: i64) -> Result<String, FsError> {
+        if text.len() > MAX_CONTENT_BYTES {
+            return Err(FsError::TooLarge);
+        }
+        let path = Path::parse(path)?;
+        let folder = self.resolve(&path)?;
+        if !self.readable(user, &folder)? {
+            return Err(FsError::NotFound);
+        }
+        if folder.kind != NodeKind::Directory {
+            return Err(FsError::Invalid("not a directory".to_string()));
+        }
+        if !self.can_write(user, &folder)? {
+            return Err(FsError::Denied);
+        }
+        self.store.add_chat(folder.id, user.id, text, now)?;
+        self.store
+            .audit(Some(user.id), "fs.chat", Some(&path.display()), now)?;
+        Ok("posted".to_string())
+    }
+
+    pub fn history(
+        &self,
+        user: &User,
+        path: &str,
+        limit: u8,
+        before: Option<i64>,
+    ) -> Result<String, FsError> {
+        let path = Path::parse(path)?;
+        let folder = self.resolve(&path)?;
+        if !self.readable(user, &folder)? {
+            return Err(FsError::NotFound);
+        }
+        if folder.kind != NodeKind::Directory {
+            return Err(FsError::Invalid("not a directory".to_string()));
+        }
+        if limit == 0 {
+            return Ok(String::new());
+        }
+        let lines = self.store.history(folder.id, u32::from(limit), before)?;
+        if lines.is_empty() {
+            return Ok(EMPTY_HISTORY.to_string());
+        }
+        Ok(lines
+            .iter()
+            .map(|line| format!("[{}] {}: {}", line.created_at, line.display_name, line.body))
+            .collect::<Vec<_>>()
+            .join("\n"))
     }
 
     pub fn chmod(&self, user: &User, path: &str, mode: Mode, now: i64) -> Result<String, FsError> {

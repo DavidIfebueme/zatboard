@@ -13,6 +13,7 @@
 - Sync before every transport send so transactions are not built against a stale chain tip.
 - Add filesystem nodes, ancestor ACLs, admin bootstrap, and the ls, cat, mkdir, write, rm, chmod, grant, and revoke dispatch.
 - Extend the live auth test with mkdir, write, ls, and cat.
+- Add response paging, the persistent outbox with retries, the balance floor, and chat history.
 
 ## 0.1.0 - 2026-02-17
 

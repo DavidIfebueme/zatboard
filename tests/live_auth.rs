@@ -80,6 +80,10 @@ async fn drive(
             .mark_processed(&memo)
             .map_err(|error| format!("failed to mark txid {} processed: {error}", memo.txid))?;
     }
+    handler
+        .flush_outbox()
+        .await
+        .map_err(|error| format!("failed to flush the outbox: {error}"))?;
     Ok(())
 }
 
@@ -190,6 +194,7 @@ async fn registers_authenticates_and_reports_whoami() {
             hourly_command_limit: 60,
             failed_attempt_limit: 3,
             lockout_seconds: 3600,
+            balance_floor_zat: 5_000_000,
         },
     );
 

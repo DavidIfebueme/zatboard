@@ -174,6 +174,7 @@ async fn poll(args: &[String]) -> Result<(), String> {
             hourly_command_limit: config.hourly_command_limit,
             failed_attempt_limit: config.failed_attempt_limit,
             lockout_seconds: config.lockout_seconds,
+            balance_floor_zat: config.balance_floor_zat,
         },
     );
     let memos = ingest.poll().await.map_err(|error| error.to_string())?;
@@ -188,6 +189,27 @@ async fn poll(args: &[String]) -> Result<(), String> {
             Err(error) => eprintln!("txid={} handler error: {error}", memo.txid),
         }
     }
+    let report = handler
+        .flush_outbox()
+        .await
+        .map_err(|error| format!("outbox flush failed: {error}"))?;
+    if report.blocked {
+        let reason = report.last_error.unwrap_or_else(|| "unknown".to_string());
+        eprintln!("outbox blocked: {reason}");
+        return Err(format!(
+            "outbox blocked with {} queued pages",
+            report.pending
+        ));
+    }
+    if report.pending > 0 {
+        let reason = report.last_error.unwrap_or_else(|| "unknown".to_string());
+        eprintln!(
+            "outbox retry pending: {} pages queued after: {reason}",
+            report.pending
+        );
+        return Err(format!("outbox has {} queued pages", report.pending));
+    }
+    println!("outbox_sent={}", report.sent);
     Ok(())
 }
 
