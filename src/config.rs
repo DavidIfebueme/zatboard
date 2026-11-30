@@ -10,6 +10,10 @@ pub struct CoordinatorConfig {
     pub chain: ChainType,
     pub finality_depth: u32,
     pub rescan_depth: u32,
+    pub daily_challenge_limit: u32,
+    pub hourly_command_limit: u32,
+    pub failed_attempt_limit: u32,
+    pub lockout_seconds: i64,
 }
 
 impl Default for CoordinatorConfig {
@@ -20,6 +24,10 @@ impl Default for CoordinatorConfig {
             chain: ChainType::Testnet,
             finality_depth: 10,
             rescan_depth: 20,
+            daily_challenge_limit: 100,
+            hourly_command_limit: 60,
+            failed_attempt_limit: 3,
+            lockout_seconds: 3600,
         }
     }
 }
@@ -65,8 +73,18 @@ impl CoordinatorConfig {
                     config.chain = ChainType::try_from(value)
                         .map_err(|_| ConfigError::Chain(value.to_string()))?
                 }
-                "finality_depth" => config.finality_depth = parse_depth(key, value)?,
-                "rescan_depth" => config.rescan_depth = parse_depth(key, value)?,
+                "finality_depth" => config.finality_depth = parse_positive_u32(key, value)?,
+                "rescan_depth" => config.rescan_depth = parse_positive_u32(key, value)?,
+                "daily_challenge_limit" => {
+                    config.daily_challenge_limit = parse_positive_u32(key, value)?
+                }
+                "hourly_command_limit" => {
+                    config.hourly_command_limit = parse_positive_u32(key, value)?
+                }
+                "failed_attempt_limit" => {
+                    config.failed_attempt_limit = parse_positive_u32(key, value)?
+                }
+                "lockout_seconds" => config.lockout_seconds = parse_positive_i64(key, value)?,
                 other => return Err(ConfigError::UnknownKey(other.to_string())),
             }
         }
@@ -78,12 +96,17 @@ impl CoordinatorConfig {
             fs::create_dir_all(parent).map_err(ConfigError::Write)?;
         }
         let text = format!(
-            "data_dir={}\nindexer={}\nchain={}\nfinality_depth={}\nrescan_depth={}\n",
+            "data_dir={}\nindexer={}\nchain={}\nfinality_depth={}\nrescan_depth={}\n\
+             daily_challenge_limit={}\nhourly_command_limit={}\nfailed_attempt_limit={}\nlockout_seconds={}\n",
             self.data_dir.display(),
             self.indexer,
             self.chain,
             self.finality_depth,
-            self.rescan_depth
+            self.rescan_depth,
+            self.daily_challenge_limit,
+            self.hourly_command_limit,
+            self.failed_attempt_limit,
+            self.lockout_seconds
         );
         fs::write(path, text).map_err(ConfigError::Write)?;
         secure(path)
@@ -104,7 +127,7 @@ impl CoordinatorConfig {
     }
 }
 
-fn parse_depth(key: &str, value: &str) -> Result<u32, ConfigError> {
+fn parse_positive_u32(key: &str, value: &str) -> Result<u32, ConfigError> {
     let parsed = value
         .parse::<u32>()
         .map_err(|_| ConfigError::InvalidValue {
@@ -112,6 +135,22 @@ fn parse_depth(key: &str, value: &str) -> Result<u32, ConfigError> {
             value: value.to_string(),
         })?;
     if parsed == 0 {
+        return Err(ConfigError::InvalidValue {
+            key: key.to_string(),
+            value: value.to_string(),
+        });
+    }
+    Ok(parsed)
+}
+
+fn parse_positive_i64(key: &str, value: &str) -> Result<i64, ConfigError> {
+    let parsed = value
+        .parse::<i64>()
+        .map_err(|_| ConfigError::InvalidValue {
+            key: key.to_string(),
+            value: value.to_string(),
+        })?;
+    if parsed <= 0 {
         return Err(ConfigError::InvalidValue {
             key: key.to_string(),
             value: value.to_string(),
@@ -166,6 +205,10 @@ mod tests {
             chain: ChainType::Testnet,
             finality_depth: 7,
             rescan_depth: 25,
+            daily_challenge_limit: 250,
+            hourly_command_limit: 30,
+            failed_attempt_limit: 5,
+            lockout_seconds: 900,
         };
         config.save(&path).unwrap();
         assert_eq!(CoordinatorConfig::load(&path).unwrap(), config);
@@ -204,6 +247,33 @@ mod tests {
     }
 
     #[test]
+    fn parses_safety_limits_and_defaults() {
+        let absent = CoordinatorConfig::parse("indexer=https://example.test:443\n").unwrap();
+        assert_eq!(
+            (
+                absent.daily_challenge_limit,
+                absent.hourly_command_limit,
+                absent.failed_attempt_limit,
+                absent.lockout_seconds
+            ),
+            (100, 60, 3, 3600)
+        );
+        let present = CoordinatorConfig::parse(
+            "daily_challenge_limit=5\nhourly_command_limit=8\nfailed_attempt_limit=4\nlockout_seconds=120\n",
+        )
+        .unwrap();
+        assert_eq!(
+            (
+                present.daily_challenge_limit,
+                present.hourly_command_limit,
+                present.failed_attempt_limit,
+                present.lockout_seconds
+            ),
+            (5, 8, 4, 120)
+        );
+    }
+
+    #[test]
     fn rejects_bad_input() {
         assert!(matches!(
             CoordinatorConfig::parse("chain=devnet\n"),
@@ -237,6 +307,25 @@ mod tests {
             CoordinatorConfig::parse("rescan_depth=0\n"),
             Err(ConfigError::InvalidValue { .. })
         ));
+        for line in [
+            "daily_challenge_limit=0\n",
+            "daily_challenge_limit=many\n",
+            "hourly_command_limit=0\n",
+            "hourly_command_limit=many\n",
+            "failed_attempt_limit=0\n",
+            "failed_attempt_limit=many\n",
+            "lockout_seconds=0\n",
+            "lockout_seconds=-1\n",
+            "lockout_seconds=soon\n",
+        ] {
+            assert!(
+                matches!(
+                    CoordinatorConfig::parse(line),
+                    Err(ConfigError::InvalidValue { .. })
+                ),
+                "{line}"
+            );
+        }
     }
 
     #[test]

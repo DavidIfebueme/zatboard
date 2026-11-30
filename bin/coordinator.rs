@@ -3,9 +3,13 @@ use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::{SystemTime, UNIX_EPOCH};
 use zatboard::config::CoordinatorConfig;
+use zatboard::handler::{Handler, HandlerConfig};
+use zatboard::identity::{hash_invite, normalize_invite, Identity, INVITE_TTL_DAYS};
 use zatboard::ingest::{Ingest, IngestConfig};
 use zatboard::store::Store;
+use zatboard::transport::MemoTransport;
 use zatboard::wallet::Wallet;
 use zatboard::zingolib_transport::ZingolibTransport;
 use zcash_address::ZcashAddress;
@@ -29,6 +33,7 @@ async fn run() -> Result<(), String> {
         "seed" => seed(&args[1..]).await,
         "transfer" => transfer(&args[1..]).await,
         "poll" => poll(&args[1..]).await,
+        "invite" => invite(&args[1..]),
         "help" | "--help" | "-h" => {
             usage();
             Ok(())
@@ -82,6 +87,7 @@ async fn init(args: &[String]) -> Result<(), String> {
         chain,
         finality_depth: CoordinatorConfig::default_finality_depth(chain),
         rescan_depth: CoordinatorConfig::default_rescan_depth(chain),
+        ..CoordinatorConfig::default()
     }
     .save(&config_path)
     .map_err(|error| error.to_string())?;
@@ -143,30 +149,100 @@ async fn seed(args: &[String]) -> Result<(), String> {
 async fn poll(args: &[String]) -> Result<(), String> {
     let flags = flags(args, &["--config"])?;
     let config = load_config(&flags)?;
-    let transport = ZingolibTransport::open(&config.data_dir, &config.indexer, config.chain)
-        .await
-        .map_err(|error| error.to_string())?;
+    let transport: Arc<dyn MemoTransport> = Arc::new(
+        ZingolibTransport::open(&config.data_dir, &config.indexer, config.chain)
+            .await
+            .map_err(|error| error.to_string())?,
+    );
     let store =
         Store::open(&config.data_dir.join("zatboard.db")).map_err(|error| error.to_string())?;
     let mut ingest = Ingest::new(
-        Arc::new(transport),
-        store,
+        transport.clone(),
+        store.clone(),
         IngestConfig {
             finality_depth: config.finality_depth,
             rescan_depth: config.rescan_depth,
         },
     );
+    let handler = Handler::new(
+        Identity::new(store.clone()),
+        store,
+        transport,
+        HandlerConfig {
+            daily_challenge_limit: config.daily_challenge_limit,
+            hourly_command_limit: config.hourly_command_limit,
+            failed_attempt_limit: config.failed_attempt_limit,
+            lockout_seconds: config.lockout_seconds,
+        },
+    );
     let memos = ingest.poll().await.map_err(|error| error.to_string())?;
     for memo in memos {
-        println!(
-            "txid={} height={} memo={}",
-            memo.txid, memo.height, memo.text
-        );
-        ingest
-            .mark_processed(&memo)
-            .map_err(|error| error.to_string())?;
+        match handler.handle(&memo, now_seconds()).await {
+            Ok(()) => {
+                ingest
+                    .mark_processed(&memo)
+                    .map_err(|error| error.to_string())?;
+                println!("txid={} height={}", memo.txid, memo.height);
+            }
+            Err(error) => eprintln!("txid={} handler error: {error}", memo.txid),
+        }
     }
     Ok(())
+}
+
+fn invite(args: &[String]) -> Result<(), String> {
+    match args.first().map(String::as_str) {
+        Some("create") => invite_create(&args[1..]),
+        Some("revoke") => invite_revoke(&args[1..]),
+        _ => Err("usage: zatboard-coordinator invite create|revoke".to_string()),
+    }
+}
+
+fn invite_create(args: &[String]) -> Result<(), String> {
+    let flags = flags(args, &["--ttl-days", "--config"])?;
+    let ttl_days = match flags.get("--ttl-days") {
+        Some(value) => value
+            .parse::<u32>()
+            .map_err(|_| "invalid --ttl-days".to_string())?,
+        None => INVITE_TTL_DAYS,
+    };
+    if ttl_days == 0 {
+        return Err("invalid --ttl-days".to_string());
+    }
+    let identity = Identity::new(open_store(&flags)?);
+    let code = identity
+        .issue_invite(None, ttl_days, now_seconds())
+        .map_err(|error| error.to_string())?;
+    println!("invite={code}");
+    Ok(())
+}
+
+fn invite_revoke(args: &[String]) -> Result<(), String> {
+    let (code, rest) = args
+        .split_first()
+        .ok_or_else(|| "missing invite code".to_string())?;
+    if code.starts_with("--") {
+        return Err("missing invite code".to_string());
+    }
+    let flags = flags(rest, &["--config"])?;
+    let code = normalize_invite(code).map_err(|error| error.to_string())?;
+    open_store(&flags)?
+        .revoke_invite(hash_invite(&code), now_seconds())
+        .map_err(|error| error.to_string())?;
+    println!("revoked={code}");
+    Ok(())
+}
+
+fn open_store(flags: &BTreeMap<String, String>) -> Result<Store, String> {
+    let config = load_config(flags)?;
+    Store::open(&config.data_dir.join("zatboard.db")).map_err(|error| error.to_string())
+}
+
+fn now_seconds() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|elapsed| elapsed.as_secs() as i64)
+        .unwrap_or(0)
 }
 
 async fn transfer(args: &[String]) -> Result<(), String> {
@@ -265,6 +341,8 @@ fn usage() {
     println!("  zatboard-coordinator seed [--config FILE]");
     println!("  zatboard-coordinator transfer --to ADDRESS --zats N [--config FILE]");
     println!("  zatboard-coordinator poll [--config FILE]");
+    println!("  zatboard-coordinator invite create [--ttl-days N] [--config FILE]");
+    println!("  zatboard-coordinator invite revoke CODE [--config FILE]");
 }
 
 #[cfg(test)]

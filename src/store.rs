@@ -61,6 +61,24 @@ CREATE TABLE IF NOT EXISTS audit (
     target TEXT,
     at INTEGER NOT NULL
 );
+CREATE TABLE IF NOT EXISTS responses (
+    user_id INTEGER NOT NULL,
+    request_id BLOB NOT NULL,
+    response TEXT NOT NULL,
+    created_at INTEGER NOT NULL,
+    PRIMARY KEY (user_id, request_id)
+);
+CREATE TABLE IF NOT EXISTS limits (
+    key TEXT NOT NULL,
+    window INTEGER NOT NULL,
+    count INTEGER NOT NULL,
+    PRIMARY KEY (key, window)
+);
+CREATE TABLE IF NOT EXISTS failures (
+    subject TEXT PRIMARY KEY,
+    count INTEGER NOT NULL,
+    locked_until INTEGER NOT NULL
+);
 ";
 
 const USER_COLUMNS: &str = "id, reply_ua, display_name, is_admin, status";
@@ -488,6 +506,146 @@ impl Store {
         Ok((updated == 1).then_some(user_id))
     }
 
+    pub fn cached_response(
+        &self,
+        user_id: i64,
+        request_id: [u8; 16],
+    ) -> Result<Option<String>, StoreError> {
+        let connection = self.lock()?;
+        let mut statement = connection
+            .prepare("SELECT response FROM responses WHERE user_id = ?1 AND request_id = ?2")
+            .map_err(|error| StoreError::Read(error.to_string()))?;
+        statement
+            .query_row(params![user_id, request_id.as_slice()], |row| row.get(0))
+            .optional()
+            .map_err(|error| StoreError::Read(error.to_string()))
+    }
+
+    pub fn cache_response(
+        &self,
+        user_id: i64,
+        request_id: [u8; 16],
+        response: &str,
+        now: i64,
+    ) -> Result<(), StoreError> {
+        let connection = self.lock()?;
+        connection
+            .execute(
+                "INSERT INTO responses (user_id, request_id, response, created_at)
+                 VALUES (?1, ?2, ?3, ?4)
+                 ON CONFLICT(user_id, request_id) DO UPDATE SET
+                     response = excluded.response,
+                     created_at = excluded.created_at",
+                params![user_id, request_id.as_slice(), response, now],
+            )
+            .map_err(|error| StoreError::Write(error.to_string()))?;
+        Ok(())
+    }
+
+    pub fn increment_limited(
+        &self,
+        key: &str,
+        window: i64,
+        limit: u32,
+    ) -> Result<bool, StoreError> {
+        let mut connection = self.lock()?;
+        let transaction = connection
+            .transaction()
+            .map_err(|error| StoreError::Write(error.to_string()))?;
+        let count: Option<i64> = transaction
+            .query_row(
+                "SELECT count FROM limits WHERE key = ?1 AND window = ?2",
+                params![key, window],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(|error| StoreError::Read(error.to_string()))?;
+        let allowed = match count {
+            None => {
+                transaction
+                    .execute(
+                        "INSERT INTO limits (key, window, count) VALUES (?1, ?2, 1)",
+                        params![key, window],
+                    )
+                    .map_err(|error| StoreError::Write(error.to_string()))?;
+                true
+            }
+            Some(count) if count >= i64::from(limit) => false,
+            Some(_) => {
+                transaction
+                    .execute(
+                        "UPDATE limits SET count = count + 1 WHERE key = ?1 AND window = ?2",
+                        params![key, window],
+                    )
+                    .map_err(|error| StoreError::Write(error.to_string()))?;
+                true
+            }
+        };
+        transaction
+            .commit()
+            .map_err(|error| StoreError::Write(error.to_string()))?;
+        Ok(allowed)
+    }
+
+    pub fn is_locked(&self, subject: &str, now: i64) -> Result<bool, StoreError> {
+        let connection = self.lock()?;
+        let mut statement = connection
+            .prepare("SELECT locked_until FROM failures WHERE subject = ?1")
+            .map_err(|error| StoreError::Read(error.to_string()))?;
+        let locked_until: Option<i64> = statement
+            .query_row([subject], |row| row.get(0))
+            .optional()
+            .map_err(|error| StoreError::Read(error.to_string()))?;
+        Ok(locked_until.is_some_and(|until| until > now))
+    }
+
+    pub fn record_failure(
+        &self,
+        subject: &str,
+        now: i64,
+        limit: u32,
+        lockout_seconds: i64,
+    ) -> Result<(), StoreError> {
+        let mut connection = self.lock()?;
+        let transaction = connection
+            .transaction()
+            .map_err(|error| StoreError::Write(error.to_string()))?;
+        transaction
+            .execute(
+                "INSERT INTO failures (subject, count, locked_until) VALUES (?1, 1, 0)
+                 ON CONFLICT(subject) DO UPDATE SET count = count + 1",
+                [subject],
+            )
+            .map_err(|error| StoreError::Write(error.to_string()))?;
+        let count: i64 = transaction
+            .query_row(
+                "SELECT count FROM failures WHERE subject = ?1",
+                [subject],
+                |row| row.get(0),
+            )
+            .map_err(|error| StoreError::Read(error.to_string()))?;
+        if count >= i64::from(limit) {
+            transaction
+                .execute(
+                    "UPDATE failures SET locked_until = ?2 WHERE subject = ?1",
+                    params![subject, now + lockout_seconds],
+                )
+                .map_err(|error| StoreError::Write(error.to_string()))?;
+        }
+        transaction
+            .commit()
+            .map_err(|error| StoreError::Write(error.to_string()))?;
+        Ok(())
+    }
+
+    pub fn clear_failures(&self, subject: &str) -> Result<(), StoreError> {
+        let connection = self.lock()?;
+        connection
+            .execute("DELETE FROM failures WHERE subject = ?1", [subject])
+            .map_err(|error| StoreError::Write(error.to_string()))?;
+        Ok(())
+    }
+
     pub fn audit(
         &self,
         actor_id: Option<i64>,
@@ -717,6 +875,17 @@ mod tests {
         store.create_invite([1; 32], None, 10, 100).unwrap();
         let user_id = store.create_user("u1old", "olduser", false, 10).unwrap();
         assert_eq!(store.user_by_id(user_id).unwrap().unwrap().status, "active");
+        store
+            .cache_response(user_id, [7; 16], "cached", 10)
+            .unwrap();
+        assert_eq!(
+            store.cached_response(user_id, [7; 16]).unwrap().as_deref(),
+            Some("cached")
+        );
+        assert!(store.increment_limited("challenge", 1, 10).unwrap());
+        assert!(!store.is_locked("u1old", 10).unwrap());
+        store.record_failure("u1old", 10, 1, 60).unwrap();
+        assert!(store.is_locked("u1old", 10).unwrap());
     }
 
     #[test]
@@ -856,6 +1025,51 @@ mod tests {
             store.consume_challenge([2; 32], 199).unwrap(),
             Some(user_id)
         );
+    }
+
+    #[test]
+    fn caches_responses_per_user_and_request() {
+        let (_dir, _path, store) = open();
+        store.cache_response(1, [1; 16], "one", 10).unwrap();
+        store.cache_response(2, [1; 16], "two", 11).unwrap();
+        assert_eq!(
+            store.cached_response(1, [1; 16]).unwrap().as_deref(),
+            Some("one")
+        );
+        assert_eq!(
+            store.cached_response(2, [1; 16]).unwrap().as_deref(),
+            Some("two")
+        );
+        assert_eq!(store.cached_response(1, [2; 16]).unwrap(), None);
+        store.cache_response(1, [1; 16], "again", 12).unwrap();
+        assert_eq!(
+            store.cached_response(1, [1; 16]).unwrap().as_deref(),
+            Some("again")
+        );
+    }
+
+    #[test]
+    fn blocks_requests_at_the_limit() {
+        let (_dir, _path, store) = open();
+        assert!(store.increment_limited("command:1", 100, 2).unwrap());
+        assert!(store.increment_limited("command:1", 100, 2).unwrap());
+        assert!(!store.increment_limited("command:1", 100, 2).unwrap());
+        assert!(store.increment_limited("command:1", 101, 2).unwrap());
+        assert!(store.increment_limited("command:2", 100, 2).unwrap());
+    }
+
+    #[test]
+    fn locks_a_subject_after_repeated_failures() {
+        let (_dir, _path, store) = open();
+        store.record_failure("u1bad", 100, 2, 60).unwrap();
+        assert!(!store.is_locked("u1bad", 100).unwrap());
+        store.record_failure("u1bad", 100, 2, 60).unwrap();
+        assert!(store.is_locked("u1bad", 159).unwrap());
+        assert!(!store.is_locked("u1bad", 160).unwrap());
+        store.record_failure("u1bad", 200, 2, 60).unwrap();
+        assert!(store.is_locked("u1bad", 200).unwrap());
+        store.clear_failures("u1bad").unwrap();
+        assert!(!store.is_locked("u1bad", 200).unwrap());
     }
 
     #[test]
