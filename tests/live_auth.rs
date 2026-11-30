@@ -317,10 +317,11 @@ async fn registers_authenticates_and_reports_whoami() {
         .expect("the live user was not stored");
     assert_eq!(data, format!("id={} name={}", user.id, display_name));
 
+    let admin_name = format!("admin{}", now_seconds());
     zatboard::admin::init_admin(
         &store,
         "ztestsapling1qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqfhgwqu",
-        "admin",
+        &admin_name,
         now_seconds(),
     )
     .expect("failed to initialize the admin");
