@@ -158,7 +158,7 @@ The user CLI embeds zingolib and keeps one file per board.
 
 ```sh
 zatboard init
-zatboard join 'zatboard://join?name=demo&address=u1...&v=1&invite=ABCD-EFGH-JK'
+zatboard join 'zatboard://join?name=demo&address=u1...&v=1&invite=ABCD-EFGH-JK' --name alice
 zatboard login --board demo
 zatboard ls --path / --board demo
 zatboard cat --path /board/hello.txt --board demo

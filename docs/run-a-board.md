@@ -1,6 +1,6 @@
 # Running a board
 
-This guide takes a new operator from source to a running testnet board. It covers the coordinator and the member CLI.
+This guide takes a new operator from source to a running testnet board. It covers the coordinator. Member CLI commands appear where they matter.
 
 ## Before you start
 
@@ -467,7 +467,7 @@ A new indexer may be behind. Wait for it to reach the cursor height before expec
 A member who loses the session file or lets the token expire runs:
 
 ```sh
-zatboard login
+zatboard login --board <name>
 ```
 
 The CLI sends an auth request with the member's reply address. The coordinator issues a fresh challenge to that address. The member returns it and gets a new 30 day token. Existing sessions stay valid until they expire or are revoked.
