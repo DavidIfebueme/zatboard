@@ -184,11 +184,11 @@ Threats and mitigations:
 trait MemoTransport {
     async fn own_address(&self) -> Result<String>;
     async fn balance_zat(&self) -> Result<u64>;
-    async fn tip_height(&self) -> Result<u32>;
+    async fn synced_height(&self) -> Result<u32>;
     async fn block_hash(&self, height: u32) -> Result<[u8; 32]>;
     async fn sync(&self) -> Result<()>;
     async fn received_since(&self, height: u32) -> Result<Vec<InboundMemo>>;
-    async fn send(&self, to: &str, memos: &[Vec<u8>]) -> Result<TxId>;
+    async fn send(&self, to: &str, memo: &[u8]) -> Result<TxId>;
 }
 
 struct InboundMemo {

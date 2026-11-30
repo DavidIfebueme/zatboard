@@ -201,7 +201,7 @@ fn secure_dir(_: &Path) -> Result<(), WalletError> {
 }
 
 #[cfg(unix)]
-fn secure_wallet(path: &Path) -> Result<(), WalletError> {
+pub(crate) fn secure_wallet(path: &Path) -> Result<(), WalletError> {
     use std::os::unix::fs::PermissionsExt;
     std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))
         .map_err(|error| WalletError::Client(error.to_string()))

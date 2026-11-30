@@ -1,0 +1,221 @@
+use std::collections::HashMap;
+use std::path::Path;
+
+use async_trait::async_trait;
+use http::Uri;
+use lightwallet_protocol::BlockId;
+use sha2::{Digest, Sha256};
+use tokio::sync::Mutex;
+use zcash_address::ZcashAddress;
+use zcash_protocol::memo::MemoBytes;
+use zcash_protocol::value::Zatoshis;
+use zingolib::config::{ChainType, ClientConfig, WalletConfig};
+use zingolib::data::receivers::{transaction_request_from_receivers, Receiver};
+use zingolib::lightclient::LightClient;
+use zingolib::netutils::time::DEFAULT_REQUEST_TIMEOUT;
+use zingolib::netutils::{GrpcIndexer, Indexer};
+use zingolib::perspective::value_transfer::ValueTransferKind;
+use zip32::AccountId;
+
+use crate::transport::{InboundMemo, MemoTransport, TransportError, TxId};
+use crate::wallet::secure_wallet;
+
+struct ChainView {
+    indexer: GrpcIndexer,
+    hashes: HashMap<u32, [u8; 32]>,
+}
+
+pub struct ZingolibTransport {
+    client: Mutex<LightClient>,
+    chain: Mutex<ChainView>,
+    synced_height: Mutex<Option<u32>>,
+}
+
+impl ZingolibTransport {
+    pub async fn open(
+        data_dir: &Path,
+        indexer: &str,
+        chain: ChainType,
+    ) -> Result<Self, TransportError> {
+        let uri = parse_indexer(indexer)?;
+        let config = ClientConfig::builder()
+            .set_chain_type(chain)
+            .set_wallet_dir(data_dir.to_path_buf())
+            .set_indexer_uri(uri.clone())
+            .set_wallet_config(WalletConfig::Read)
+            .build()
+            .map_err(|error| TransportError::Indexer(error.to_string()))?;
+        let client = LightClient::new(config, false)
+            .await
+            .map_err(|error| TransportError::Indexer(error.to_string()))?;
+        zingolib::ensure_default_crypto_provider();
+        let indexer = GrpcIndexer::new(uri)
+            .await
+            .map_err(|error| TransportError::Indexer(error.to_string()))?;
+        Ok(Self {
+            client: Mutex::new(client),
+            chain: Mutex::new(ChainView {
+                indexer,
+                hashes: HashMap::new(),
+            }),
+            synced_height: Mutex::new(None),
+        })
+    }
+}
+
+fn parse_indexer(indexer: &str) -> Result<Uri, TransportError> {
+    indexer
+        .parse::<Uri>()
+        .map_err(|error| TransportError::Indexer(error.to_string()))
+}
+
+#[async_trait]
+impl MemoTransport for ZingolibTransport {
+    async fn own_address(&self) -> Result<String, TransportError> {
+        let addresses = self.client.lock().await.unified_addresses_json().await;
+        addresses
+            .members()
+            .next()
+            .and_then(|entry| entry["encoded_address"].as_str())
+            .map(str::to_string)
+            .ok_or_else(|| TransportError::Indexer("wallet has no unified address".to_string()))
+    }
+
+    async fn balance_zat(&self) -> Result<u64, TransportError> {
+        let balance = self
+            .client
+            .lock()
+            .await
+            .account_balance(AccountId::ZERO)
+            .await
+            .map_err(|error| TransportError::Indexer(error.to_string()))?;
+        Ok([
+            balance.total_ironwood_balance,
+            balance.total_orchard_balance,
+            balance.total_sapling_balance,
+        ]
+        .into_iter()
+        .flatten()
+        .map(|value| value.into_u64())
+        .sum())
+    }
+
+    async fn synced_height(&self) -> Result<u32, TransportError> {
+        self.synced_height
+            .lock()
+            .await
+            .ok_or_else(|| TransportError::Indexer("wallet has not been synced".to_string()))
+    }
+
+    async fn block_hash(&self, height: u32) -> Result<[u8; 32], TransportError> {
+        let mut chain = self.chain.lock().await;
+        if let Some(hash) = chain.hashes.get(&height) {
+            return Ok(*hash);
+        }
+        let block = chain
+            .indexer
+            .get_block(
+                BlockId {
+                    height: u64::from(height),
+                    hash: Vec::new(),
+                },
+                DEFAULT_REQUEST_TIMEOUT,
+            )
+            .await
+            .map_err(|error| TransportError::Indexer(error.to_string()))?;
+        let hash: [u8; 32] = block.hash.as_slice().try_into().map_err(|_| {
+            TransportError::Indexer(format!("block {height} did not report a 32-byte hash"))
+        })?;
+        chain.hashes.insert(height, hash);
+        Ok(hash)
+    }
+
+    async fn sync(&self) -> Result<(), TransportError> {
+        let mut client = self.client.lock().await;
+        let result = client
+            .sync_to_tip_and_await()
+            .await
+            .map_err(|error| TransportError::Indexer(error.to_string()))?;
+        client
+            .flush()
+            .await
+            .map_err(|error| TransportError::Indexer(error.to_string()))?;
+        secure_wallet(&client.wallet_path())
+            .map_err(|error| TransportError::Indexer(error.to_string()))?;
+        self.chain.lock().await.hashes.clear();
+        *self.synced_height.lock().await = Some(result.sync_end_height.into());
+        Ok(())
+    }
+
+    async fn received_since(&self, height: u32) -> Result<Vec<InboundMemo>, TransportError> {
+        let transfers = self
+            .client
+            .lock()
+            .await
+            .messages_containing(None)
+            .await
+            .map_err(|error| TransportError::Indexer(error.to_string()))?;
+        let mut memos = Vec::new();
+        for transfer in transfers.iter() {
+            if transfer.kind != ValueTransferKind::Received {
+                continue;
+            }
+            if !transfer.status.is_confirmed() {
+                continue;
+            }
+            let transfer_height: u32 = transfer.blockheight.into();
+            if transfer_height < height {
+                continue;
+            }
+            let block_hash = self.block_hash(transfer_height).await?;
+            for text in &transfer.memos {
+                if text.is_empty() {
+                    continue;
+                }
+                memos.push(InboundMemo {
+                    txid: transfer.txid.to_string(),
+                    memo_key: Sha256::digest(text.as_bytes()).into(),
+                    height: transfer_height,
+                    block_hash,
+                    text: text.clone(),
+                });
+            }
+        }
+        Ok(memos)
+    }
+
+    async fn send(&self, to: &str, memo: &[u8]) -> Result<TxId, TransportError> {
+        let recipient = to
+            .parse::<ZcashAddress>()
+            .map_err(|error| TransportError::Recipient(error.to_string()))?;
+        if !recipient.can_receive_memo() {
+            return Err(TransportError::Recipient(
+                "recipient cannot receive a memo".to_string(),
+            ));
+        }
+        if memo.is_empty() {
+            return Err(TransportError::Send("empty memo".to_string()));
+        }
+        let memo =
+            MemoBytes::from_bytes(memo).map_err(|error| TransportError::Send(error.to_string()))?;
+        let request = transaction_request_from_receivers(vec![Receiver {
+            recipient_address: recipient,
+            amount: Zatoshis::ZERO,
+            memo: Some(memo),
+        }])
+        .map_err(|error| TransportError::Send(format!("{error:?}")))?;
+        let mut client = self.client.lock().await;
+        let reports = client
+            .quick_send_reported(request, AccountId::ZERO, true)
+            .await
+            .map_err(|error| TransportError::Send(error.to_string()))?;
+        let txid = TxId(reports.first().txid.to_string());
+        client
+            .flush()
+            .await
+            .map_err(|error| TransportError::Send(error.to_string()))?;
+        secure_wallet(&client.wallet_path())
+            .map_err(|error| TransportError::Send(error.to_string()))?;
+        Ok(txid)
+    }
+}
