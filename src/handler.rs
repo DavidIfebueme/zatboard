@@ -1,10 +1,10 @@
 use std::sync::Arc;
 
 use crate::body::{Body, BodyError, Command, ErrorCode, Response};
-use crate::envelope::{Envelope, EnvelopeError, Flags, Kind, MAX_BODY_BYTES};
+use crate::envelope::{Envelope, EnvelopeError, Flags, Kind};
 use crate::fs::{Fs, FsError};
 use crate::identity::{Identity, IdentityError};
-use crate::store::{Store, StoreError};
+use crate::store::{PageText, Store, StoreError, User};
 use crate::transport::{InboundMemo, MemoTransport, TransportError};
 use crate::wallet::parse_shielded_recipient;
 
@@ -12,6 +12,9 @@ const DAY_SECONDS: i64 = 24 * 60 * 60;
 const HOUR_SECONDS: i64 = 60 * 60;
 const CHALLENGE_KEY: &str = "challenge";
 const ZERO_TOKEN: [u8; 16] = [0u8; 16];
+const PAGE_DATA_BYTES: usize = 342;
+const MAX_PAGES: usize = 16;
+const TRUNCATION_MARKER: &str = "\n[truncated]";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct HandlerConfig {
@@ -19,6 +22,7 @@ pub struct HandlerConfig {
     pub hourly_command_limit: u32,
     pub failed_attempt_limit: u32,
     pub lockout_seconds: i64,
+    pub balance_floor_zat: u64,
 }
 
 pub struct Handler {
@@ -100,46 +104,75 @@ impl Handler {
                     return Ok(());
                 }
                 self.store.clear_failures(&subject)?;
+                let user = self.store.user_by_id(registration.user_id)?;
                 self.send_response(
                     reply,
+                    user.as_ref(),
                     envelope.id,
                     Response::Challenge {
                         value: registration.challenge,
                     },
+                    now,
                 )
                 .await
             }
             Err(IdentityError::AlreadyRegistered) => {
                 self.record_failure(&subject, now)?;
-                self.send_error(reply, envelope.id, ErrorCode::Auth, "already registered")
-                    .await
+                let user = self.store.user_by_reply(reply)?;
+                self.send_error(
+                    reply,
+                    user.as_ref(),
+                    envelope.id,
+                    ErrorCode::Auth,
+                    "already registered",
+                    now,
+                )
+                .await
             }
             Err(IdentityError::DisplayNameTaken)
             | Err(IdentityError::Store(StoreError::Conflict)) => {
                 self.send_error(
                     reply,
+                    None,
                     envelope.id,
                     ErrorCode::Invalid,
                     "display name already in use",
+                    now,
                 )
                 .await
             }
             Err(IdentityError::Store(_)) => {
-                self.send_error(reply, envelope.id, ErrorCode::Internal, "internal error")
-                    .await
+                self.send_error(
+                    reply,
+                    None,
+                    envelope.id,
+                    ErrorCode::Internal,
+                    "internal error",
+                    now,
+                )
+                .await
             }
             Err(IdentityError::InvalidInvite) => {
                 self.record_failure(&subject, now)?;
-                self.send_error(reply, envelope.id, ErrorCode::Invalid, "invalid invite")
-                    .await
+                self.send_error(
+                    reply,
+                    None,
+                    envelope.id,
+                    ErrorCode::Invalid,
+                    "invalid invite",
+                    now,
+                )
+                .await
             }
             Err(IdentityError::InvalidName) => {
                 self.record_failure(&subject, now)?;
                 self.send_error(
                     reply,
+                    None,
                     envelope.id,
                     ErrorCode::Invalid,
                     "invalid display name",
+                    now,
                 )
                 .await
             }
@@ -172,19 +205,29 @@ impl Handler {
                 )? {
                     return Ok(());
                 }
+                let user = self.store.user_by_id(registration.user_id)?;
                 self.send_response(
                     reply,
+                    user.as_ref(),
                     envelope.id,
                     Response::Challenge {
                         value: registration.challenge,
                     },
+                    now,
                 )
                 .await
             }
             Err(IdentityError::UnknownUser) => Ok(()),
             Err(IdentityError::Store(_)) => {
-                self.send_error(reply, envelope.id, ErrorCode::Internal, "internal error")
-                    .await
+                self.send_error(
+                    reply,
+                    None,
+                    envelope.id,
+                    ErrorCode::Internal,
+                    "internal error",
+                    now,
+                )
+                .await
             }
             Err(_) => Ok(()),
         }
@@ -207,10 +250,12 @@ impl Handler {
         };
         self.send_response(
             &user.reply_ua,
+            Some(&user),
             envelope.id,
             Response::Token {
                 value: session.token,
             },
+            now,
         )
         .await
     }
@@ -236,16 +281,25 @@ impl Handler {
             return self
                 .send_error(
                     &user.reply_ua,
+                    Some(&user),
                     envelope.id,
                     ErrorCode::Rate,
                     "hourly command limit reached",
+                    now,
                 )
                 .await;
         }
         if let Some(cached) = self.store.cached_response(user.id, envelope.id)? {
-            self.transport
-                .send(&user.reply_ua, cached.as_bytes())
-                .await?;
+            if self.store.outbox_pages(user.id, envelope.id)?.is_empty() {
+                let pages = vec![PageText {
+                    page: 1,
+                    pages: 1,
+                    text: cached,
+                }];
+                self.store.queue_pages(user.id, envelope.id, &pages, now)?;
+            } else {
+                self.store.requeue_page(user.id, envelope.id, 1)?;
+            }
             return Ok(());
         }
         let response = match command {
@@ -265,6 +319,14 @@ impl Handler {
                 fs_response(self.fs.write(&user, &path, &data, force, now))
             }
             Command::Rm { path } => fs_response(self.fs.rm(&user, &path, now)),
+            Command::Chat { path, text } => {
+                fs_response(self.fs.chat(&user, &path, envelope.id, &text, now))
+            }
+            Command::History {
+                path,
+                limit,
+                before,
+            } => fs_response(self.fs.history(&user, &path, limit, before)),
             Command::Chmod { path, mode } => fs_response(self.fs.chmod(&user, &path, mode, now)),
             Command::Grant {
                 path,
@@ -276,16 +338,14 @@ impl Handler {
                 user_id,
                 perm,
             } => fs_response(self.fs.revoke(&user, &path, user_id, perm, now)),
-            Command::Chat { .. } | Command::History { .. } | Command::Page { .. } => {
-                error(ErrorCode::Invalid, "not implemented")
+            Command::Page { request_id, page } => {
+                if self.store.requeue_page(user.id, request_id, page)? {
+                    return Ok(());
+                }
+                error(ErrorCode::Invalid, "invalid page")
             }
         };
-        let response = fit_response(response);
-        let text = self.response_text(envelope.id, response)?;
-        self.store
-            .cache_response(user.id, envelope.id, &text, now)?;
-        self.transport.send(&user.reply_ua, text.as_bytes()).await?;
-        Ok(())
+        self.respond(&user, envelope.id, response, now)
     }
 
     fn record_failure(&self, subject: &str, now: i64) -> Result<(), HandlerError> {
@@ -298,59 +358,192 @@ impl Handler {
         Ok(())
     }
 
-    fn response_text(&self, id: [u8; 16], response: Response) -> Result<String, HandlerError> {
-        let body = Body::Response(response).encode()?;
-        let envelope = Envelope {
-            kind: Kind::Response,
-            flags: Flags::new(0).with(Flags::LAST_PAGE, true),
-            id,
-            token: ZERO_TOKEN,
-            page: 1,
-            pages: 1,
-            body,
-        };
-        Ok(envelope.encode()?)
+    fn respond(
+        &self,
+        user: &User,
+        id: [u8; 16],
+        response: Response,
+        now: i64,
+    ) -> Result<(), HandlerError> {
+        let pages = build_pages(id, response)?;
+        self.store.queue_response(user.id, id, &pages, now)?;
+        Ok(())
+    }
+
+    pub async fn flush_outbox(&self) -> Result<OutboxReport, HandlerError> {
+        let mut report = OutboxReport::default();
+        let floor = self.config.balance_floor_zat;
+        for page in self.store.queued_outbox()? {
+            if floor > 0 && self.transport.balance_zat().await? < floor {
+                report.pending = self.store.pending_outbox()?;
+                report.blocked = true;
+                report.last_error = Some(format!("balance below floor of {floor} zats"));
+                return Ok(report);
+            }
+            let Some(user) = self.store.user_by_id(page.user_id)? else {
+                return Err(
+                    StoreError::Write(format!("outbox row {} has no user", page.id)).into(),
+                );
+            };
+            match self
+                .transport
+                .send(&user.reply_ua, page.text.as_bytes())
+                .await
+            {
+                Ok(_) => {
+                    self.store.mark_sent(page.id)?;
+                    report.sent += 1;
+                }
+                Err(error) => {
+                    self.store
+                        .record_attempt(page.id, backoff_seconds(page.attempts))?;
+                    report.pending = self.store.pending_outbox()?;
+                    report.last_error = Some(error.to_string());
+                    return Ok(report);
+                }
+            }
+        }
+        report.pending = self.store.pending_outbox()?;
+        Ok(report)
     }
 
     async fn send_response(
         &self,
         to: &str,
+        user: Option<&User>,
         id: [u8; 16],
         response: Response,
+        now: i64,
     ) -> Result<(), HandlerError> {
-        let text = self.response_text(id, response)?;
-        self.transport.send(to, text.as_bytes()).await?;
-        Ok(())
+        let pages = build_pages(id, response)?;
+        match user {
+            Some(user) => {
+                self.store.queue_pages(user.id, id, &pages, now)?;
+                Ok(())
+            }
+            None => {
+                if let Some(first) = pages.first() {
+                    self.transport.send(to, first.text.as_bytes()).await?;
+                }
+                Ok(())
+            }
+        }
     }
 
     async fn send_error(
         &self,
         to: &str,
+        user: Option<&User>,
         id: [u8; 16],
         code: ErrorCode,
         message: &str,
+        now: i64,
     ) -> Result<(), HandlerError> {
         self.send_response(
             to,
+            user,
             id,
             Response::Err {
                 code,
                 message: message.to_string(),
             },
+            now,
         )
         .await
     }
 }
 
-fn fit_response(response: Response) -> Response {
-    let oversized = match Body::Response(response.clone()).encode() {
-        Ok(body) => body.len() > MAX_BODY_BYTES,
-        Err(_) => true,
-    };
-    if oversized {
-        return error(ErrorCode::Invalid, "response too large");
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct OutboxReport {
+    pub sent: u32,
+    pub pending: u32,
+    pub blocked: bool,
+    pub last_error: Option<String>,
+}
+
+fn backoff_seconds(attempts: u32) -> i64 {
+    if attempts == 0 {
+        return 0;
     }
-    response
+    let exponent = i64::from(attempts.saturating_sub(1).min(7));
+    (30 * (1 << exponent)).min(3600)
+}
+
+fn build_pages(id: [u8; 16], response: Response) -> Result<Vec<PageText>, HandlerError> {
+    match build_pages_inner(id, &response) {
+        Ok(pages) => Ok(pages),
+        Err(_) => build_pages_inner(id, &error(ErrorCode::Invalid, "response too large")),
+    }
+}
+
+fn build_pages_inner(id: [u8; 16], response: &Response) -> Result<Vec<PageText>, HandlerError> {
+    let chunks = match response {
+        Response::Ok { data } => split_pages(data),
+        _ => vec![String::new()],
+    };
+    let pages = chunks.len() as u8;
+    let mut result = Vec::with_capacity(chunks.len());
+    for (index, chunk) in chunks.iter().enumerate() {
+        let payload = match response {
+            Response::Ok { .. } => Response::Ok {
+                data: chunk.clone(),
+            },
+            other => other.clone(),
+        };
+        let page = index as u8 + 1;
+        let envelope = Envelope {
+            kind: Kind::Response,
+            flags: Flags::new(0).with(Flags::LAST_PAGE, page == pages),
+            id,
+            token: ZERO_TOKEN,
+            page,
+            pages,
+            body: Body::Response(payload).encode()?,
+        };
+        result.push(PageText {
+            page,
+            pages,
+            text: envelope.encode()?,
+        });
+    }
+    Ok(result)
+}
+
+fn split_pages(data: &str) -> Vec<String> {
+    let mut chunks: Vec<String> = Vec::new();
+    let mut current = String::new();
+    let mut current_len = 0;
+    for character in data.chars() {
+        let width = character.len_utf8();
+        if current_len + width > PAGE_DATA_BYTES {
+            chunks.push(std::mem::take(&mut current));
+            current_len = 0;
+        }
+        current.push(character);
+        current_len += width;
+    }
+    if !current.is_empty() {
+        chunks.push(current);
+    }
+    if chunks.is_empty() {
+        chunks.push(String::new());
+    }
+    if chunks.len() > MAX_PAGES {
+        chunks.truncate(MAX_PAGES);
+        if let Some(last) = chunks.last_mut() {
+            let keep = PAGE_DATA_BYTES - TRUNCATION_MARKER.len();
+            let mut truncated = String::new();
+            for character in last.chars() {
+                if truncated.len() + character.len_utf8() > keep {
+                    break;
+                }
+                truncated.push(character);
+            }
+            truncated.push_str(TRUNCATION_MARKER);
+            *last = truncated;
+        }
+    }
+    chunks
 }
 
 fn fs_response(result: Result<String, FsError>) -> Response {
@@ -408,7 +601,8 @@ pub enum HandlerError {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::transport::FakeTransport;
+    use crate::transport::{FakeTransport, SentMemo, TxId};
+    use std::sync::atomic::{AtomicUsize, Ordering};
     use tempfile::tempdir;
 
     const ALICE: &str = "utest10c5kutapazdnf8ztl3pu43nkfsjx89fy3uuff8tsmxm6s86j37pe7uz94z5jhkl49pqe8yz75rlsaygexk6jpaxwx0esjr8wm5ut7d5s";
@@ -425,20 +619,29 @@ mod tests {
 
     impl Fixture {
         fn new(config: HandlerConfig) -> Self {
+            let transport = FakeTransport::new("u1coordinator");
+            Self::with(config, Arc::new(transport.clone()), transport)
+        }
+
+        fn flaky(config: HandlerConfig) -> Self {
+            let recorder = FakeTransport::new("u1coordinator");
+            let transport = FlakyTransport::new(recorder.clone(), 1);
+            Self::with(config, Arc::new(transport), recorder)
+        }
+
+        fn with(
+            config: HandlerConfig,
+            transport: Arc<dyn MemoTransport>,
+            recorder: FakeTransport,
+        ) -> Self {
             let dir = tempdir().unwrap();
             let store = Store::open(&dir.path().join("zatboard.db")).unwrap();
             let identity = Identity::new(store.clone());
-            let transport = FakeTransport::new("u1coordinator");
-            let handler = Handler::new(
-                identity.clone(),
-                store.clone(),
-                Arc::new(transport.clone()),
-                config,
-            );
+            let handler = Handler::new(identity.clone(), store.clone(), transport, config);
             Self {
                 _dir: dir,
                 handler,
-                transport,
+                transport: recorder,
                 identity,
                 store,
             }
@@ -449,12 +652,64 @@ mod tests {
         }
     }
 
+    struct FlakyTransport {
+        inner: FakeTransport,
+        remaining_failures: AtomicUsize,
+    }
+
+    impl FlakyTransport {
+        fn new(inner: FakeTransport, failures: usize) -> Self {
+            Self {
+                inner,
+                remaining_failures: AtomicUsize::new(failures),
+            }
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl MemoTransport for FlakyTransport {
+        async fn own_address(&self) -> Result<String, TransportError> {
+            self.inner.own_address().await
+        }
+
+        async fn balance_zat(&self) -> Result<u64, TransportError> {
+            self.inner.balance_zat().await
+        }
+
+        async fn synced_height(&self) -> Result<u32, TransportError> {
+            self.inner.synced_height().await
+        }
+
+        async fn block_hash(&self, height: u32) -> Result<[u8; 32], TransportError> {
+            self.inner.block_hash(height).await
+        }
+
+        async fn sync(&self) -> Result<(), TransportError> {
+            self.inner.sync().await
+        }
+
+        async fn received_since(&self, height: u32) -> Result<Vec<InboundMemo>, TransportError> {
+            self.inner.received_since(height).await
+        }
+
+        async fn send(&self, to: &str, memo: &[u8]) -> Result<TxId, TransportError> {
+            let remaining = self.remaining_failures.load(Ordering::SeqCst);
+            if remaining > 0 {
+                self.remaining_failures
+                    .store(remaining - 1, Ordering::SeqCst);
+                return Err(TransportError::Send("injected send failure".to_string()));
+            }
+            self.inner.send(to, memo).await
+        }
+    }
+
     fn config() -> HandlerConfig {
         HandlerConfig {
             daily_challenge_limit: 100,
             hourly_command_limit: 60,
             failed_attempt_limit: 3,
             lockout_seconds: 3600,
+            balance_floor_zat: 0,
         }
     }
 
@@ -535,8 +790,60 @@ mod tests {
             )
             .await
             .unwrap();
+        fixture.handler.flush_outbox().await.unwrap();
         let sent = fixture.sent().await;
         response(&text(sent.last().expect("a command response was sent")))
+    }
+
+    async fn deliver(fixture: &Fixture, token: [u8; 16], id: [u8; 16], command: Command) {
+        fixture
+            .handler
+            .handle(
+                &memo(Kind::Command, id, token, Body::Command(command)),
+                2_000,
+            )
+            .await
+            .unwrap();
+    }
+
+    fn page_payloads(sent: &[SentMemo], id: [u8; 16]) -> Vec<(u8, u8, bool, String)> {
+        let mut pages: Vec<(u8, u8, bool, String)> = sent
+            .iter()
+            .filter_map(|memo| {
+                let envelope = Envelope::decode(&text(memo)).ok()?;
+                if envelope.id != id {
+                    return None;
+                }
+                let Body::Response(Response::Ok { data }) = Body::decode(&envelope.body).ok()?
+                else {
+                    return None;
+                };
+                Some((
+                    envelope.page,
+                    envelope.pages,
+                    envelope.flags.bits() & Flags::LAST_PAGE != 0,
+                    data,
+                ))
+            })
+            .collect();
+        pages.sort_by_key(|page| page.0);
+        pages
+    }
+
+    async fn fill_board(fixture: &Fixture, token: [u8; 16]) {
+        for index in 0..12u8 {
+            run(
+                fixture,
+                token,
+                [60 + index; 16],
+                Command::Write {
+                    path: format!("/board/{}{:02}", "a".repeat(30), index),
+                    data: String::new(),
+                    force: false,
+                },
+            )
+            .await;
+        }
     }
 
     #[tokio::test]
@@ -673,7 +980,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn phase_four_commands_are_not_implemented() {
+    async fn chat_and_history_reach_the_board() {
         let fixture = Fixture::new(config());
         board(&fixture);
         let (_, token) = session(&fixture, ALICE, "alice");
@@ -684,51 +991,63 @@ mod tests {
                 [48; 16],
                 Command::Chat {
                     path: "/board".to_string(),
-                    text: "hi".to_string(),
+                    text: "hello".to_string(),
                 },
             )
             .await,
-            Response::Err {
-                code: ErrorCode::Invalid,
-                message: "not implemented".to_string(),
+            Response::Ok {
+                data: "posted".to_string(),
             }
         );
+        let history = run(
+            &fixture,
+            token,
+            [49; 16],
+            Command::History {
+                path: "/board".to_string(),
+                limit: 10,
+                before: None,
+            },
+        )
+        .await;
+        let Response::Ok { data } = history else {
+            panic!("expected a history response");
+        };
+        assert!(data.contains("hello"));
+        assert!(data.contains("alice"));
     }
 
     #[tokio::test]
-    async fn an_oversized_listing_is_refused() {
+    async fn a_large_listing_is_paged() {
         let fixture = Fixture::new(config());
         board(&fixture);
         let (_, token) = session(&fixture, ALICE, "alice");
-        for index in 0..12u8 {
-            run(
-                &fixture,
-                token,
-                [60 + index; 16],
-                Command::Write {
-                    path: format!("/board/{}{:02}", "a".repeat(30), index),
-                    data: String::new(),
-                    force: false,
-                },
-            )
-            .await;
-        }
-        let listing = run(
+        fill_board(&fixture, token).await;
+        let id = [80; 16];
+        deliver(
             &fixture,
             token,
-            [80; 16],
+            id,
             Command::Ls {
                 path: "/board".to_string(),
             },
         )
         .await;
-        assert_eq!(
-            listing,
-            Response::Err {
-                code: ErrorCode::Invalid,
-                message: "response too large".to_string(),
-            }
-        );
+        fixture.handler.flush_outbox().await.unwrap();
+        let sent = fixture.sent().await;
+        let pages = page_payloads(&sent, id);
+        assert!(pages.len() > 1);
+        let total = pages[0].1;
+        assert_eq!(total as usize, pages.len());
+        assert_eq!(pages[0].0, 1);
+        assert!(pages.last().unwrap().2);
+        let mut assembled = String::new();
+        for (page, count, last, data) in &pages {
+            assert_eq!(*count, total);
+            assert_eq!(*last, *page == total);
+            assembled.push_str(data);
+        }
+        assert!(assembled.contains(&"a".repeat(30)));
     }
 
     #[tokio::test]
@@ -740,6 +1059,7 @@ mod tests {
             .handle(&register_memo([1; 16], ALICE, "alice", &invite), 2_000)
             .await
             .unwrap();
+        fixture.handler.flush_outbox().await.unwrap();
         let sent = fixture.sent().await;
         assert_eq!(sent.len(), 1);
         assert_eq!(sent[0].to, ALICE);
@@ -767,6 +1087,7 @@ mod tests {
         }
         let memo = register_memo([20; 16], ALICE, "alice", &valid);
         fixture.handler.handle(&memo, 2_000).await.unwrap();
+        fixture.handler.flush_outbox().await.unwrap();
         let sent = fixture.sent().await;
         let last = sent.last().expect("a response was sent");
         let Response::Challenge { .. } = response(&text(last)) else {
@@ -783,6 +1104,7 @@ mod tests {
             .handle(&register_memo([30; 16], ALICE, "alice", &invite), 2_000)
             .await
             .unwrap();
+        fixture.handler.flush_outbox().await.unwrap();
         let sent = fixture.sent().await;
         let Response::Challenge { value } = response(&text(&sent[0])) else {
             panic!("expected a challenge response");
@@ -794,6 +1116,7 @@ mod tests {
             Body::Auth { challenge: value },
         );
         fixture.handler.handle(&auth, 2_001).await.unwrap();
+        fixture.handler.flush_outbox().await.unwrap();
         let sent = fixture.sent().await;
         let last = sent.last().expect("a token response was sent");
         assert_eq!(last.to, ALICE);
@@ -932,15 +1255,14 @@ mod tests {
     async fn command_serves_a_cached_response_without_reexecuting() {
         let fixture = Fixture::new(config());
         let (user, token) = session(&fixture, ALICE, "alice");
-        let cached = fixture
-            .handler
-            .response_text(
-                [8; 16],
-                Response::Ok {
-                    data: "cached".to_string(),
-                },
-            )
-            .unwrap();
+        let cached = build_pages(
+            [8; 16],
+            Response::Ok {
+                data: "cached".to_string(),
+            },
+        )
+        .unwrap();
+        let cached = cached[0].text.clone();
         fixture
             .store
             .cache_response(user.id, [8; 16], &cached, 2_000)
@@ -958,6 +1280,7 @@ mod tests {
             )
             .await
             .unwrap();
+        fixture.handler.flush_outbox().await.unwrap();
         let sent = fixture.sent().await;
         assert_eq!(sent.len(), 1);
         assert_eq!(sent[0].to, ALICE);
@@ -981,6 +1304,7 @@ mod tests {
             )
             .await
             .unwrap();
+        fixture.handler.flush_outbox().await.unwrap();
         let sent = fixture.sent().await;
         assert_eq!(
             response(&text(&sent[0])),
@@ -1002,6 +1326,7 @@ mod tests {
             )
             .await
             .unwrap();
+        fixture.handler.flush_outbox().await.unwrap();
         let sent = fixture.sent().await;
         assert_eq!(
             response(&text(&sent[1])),
@@ -1048,6 +1373,7 @@ mod tests {
             )
             .await
             .unwrap();
+        fixture.handler.flush_outbox().await.unwrap();
         let sent = fixture.sent().await;
         assert_eq!(sent.len(), 2);
         assert_eq!(
@@ -1071,6 +1397,7 @@ mod tests {
             )
             .await
             .unwrap();
+        fixture.handler.flush_outbox().await.unwrap();
         assert_eq!(fixture.sent().await.len(), 3);
     }
 
@@ -1092,6 +1419,7 @@ mod tests {
             .handle(&register_memo([15; 16], BOB, "bob", &second), 2_000)
             .await
             .unwrap();
+        fixture.handler.flush_outbox().await.unwrap();
         let sent = fixture.sent().await;
         assert_eq!(sent.len(), 1);
         assert!(fixture.store.user_by_reply(BOB).unwrap().is_none());
@@ -1119,5 +1447,179 @@ mod tests {
         paged.text = envelope.encode().unwrap();
         fixture.handler.handle(&paged, 2_000).await.unwrap();
         assert!(fixture.sent().await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn the_outbox_retries_a_failed_page_and_sends_it_once() {
+        let fixture = Fixture::flaky(config());
+        board(&fixture);
+        let (_, token) = session(&fixture, ALICE, "alice");
+        deliver(&fixture, token, [90; 16], Command::Whoami).await;
+
+        let first = fixture.handler.flush_outbox().await.unwrap();
+        assert_eq!(first.sent, 0);
+        assert_eq!(first.pending, 1);
+        assert!(fixture.sent().await.is_empty());
+
+        let second = fixture.handler.flush_outbox().await.unwrap();
+        assert_eq!(second.sent, 1);
+        assert_eq!(second.pending, 0);
+        assert_eq!(fixture.sent().await.len(), 1);
+
+        let third = fixture.handler.flush_outbox().await.unwrap();
+        assert_eq!(third.sent, 0);
+        assert_eq!(fixture.sent().await.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn the_outbox_stops_below_the_balance_floor() {
+        let fixture = Fixture::new(HandlerConfig {
+            balance_floor_zat: 10_000,
+            ..config()
+        });
+        board(&fixture);
+        let (_, token) = session(&fixture, ALICE, "alice");
+        deliver(&fixture, token, [91; 16], Command::Whoami).await;
+
+        let blocked = fixture.handler.flush_outbox().await.unwrap();
+        assert!(blocked.blocked);
+        assert_eq!(blocked.sent, 0);
+        assert_eq!(blocked.pending, 1);
+        assert!(fixture.sent().await.is_empty());
+
+        fixture.transport.set_balance(10_000).await;
+        let sent = fixture.handler.flush_outbox().await.unwrap();
+        assert!(!sent.blocked);
+        assert_eq!(sent.sent, 1);
+        assert_eq!(fixture.sent().await.len(), 1);
+    }
+
+    #[test]
+    fn an_oversized_payload_is_capped_with_a_marker() {
+        let data = "y".repeat(20_000);
+        let chunks = split_pages(&data);
+        assert_eq!(chunks.len(), MAX_PAGES);
+        assert!(chunks.last().unwrap().ends_with(TRUNCATION_MARKER));
+        assert!(chunks.iter().all(|chunk| chunk.len() <= PAGE_DATA_BYTES));
+    }
+
+    #[test]
+    fn paging_splits_on_character_boundaries() {
+        let data = "é".repeat(400);
+        let chunks = split_pages(&data);
+        assert!(chunks.len() > 1);
+        assert!(chunks.iter().all(|chunk| chunk.len() <= PAGE_DATA_BYTES));
+        assert_eq!(chunks.concat(), data);
+    }
+
+    #[tokio::test]
+    async fn a_five_kilobyte_history_arrives_complete() {
+        let fixture = Fixture::new(HandlerConfig {
+            hourly_command_limit: 500,
+            ..config()
+        });
+        board(&fixture);
+        let (_, token) = session(&fixture, ALICE, "alice");
+        let body = "z".repeat(42);
+        for index in 0..92u8 {
+            run(
+                &fixture,
+                token,
+                [100 + index; 16],
+                Command::Chat {
+                    path: "/board".to_string(),
+                    text: format!("{body}{index:02}"),
+                },
+            )
+            .await;
+        }
+        let id = [210; 16];
+        deliver(
+            &fixture,
+            token,
+            id,
+            Command::History {
+                path: "/board".to_string(),
+                limit: 200,
+                before: None,
+            },
+        )
+        .await;
+        fixture.handler.flush_outbox().await.unwrap();
+        let pages = page_payloads(&fixture.sent().await, id);
+        let assembled: String = pages.iter().map(|(_, _, _, data)| data.as_str()).collect();
+        assert!(pages.len() > 1);
+        assert!(assembled.len() > 5_000);
+        assert!(assembled.contains(&format!("{body}00")));
+        assert!(assembled.contains(&format!("{body}91")));
+    }
+
+    #[test]
+    fn a_five_kilobyte_payload_survives_paging() {
+        let data = "x".repeat(5_000);
+        let chunks = split_pages(&data);
+        assert!(chunks.len() > 1);
+        assert!(chunks.len() <= MAX_PAGES);
+        assert!(chunks.iter().all(|chunk| chunk.len() <= PAGE_DATA_BYTES));
+        assert_eq!(chunks.concat(), data);
+    }
+
+    #[tokio::test]
+    async fn a_page_request_from_another_user_is_refused() {
+        let fixture = Fixture::new(config());
+        board(&fixture);
+        let (_, alice) = session(&fixture, ALICE, "alice");
+        let (_, bob) = session(&fixture, BOB, "bob");
+        fill_board(&fixture, alice).await;
+        let id = [81; 16];
+        deliver(
+            &fixture,
+            alice,
+            id,
+            Command::Ls {
+                path: "/board".to_string(),
+            },
+        )
+        .await;
+        fixture.handler.flush_outbox().await.unwrap();
+        let sent_before = fixture.sent().await.len();
+
+        deliver(
+            &fixture,
+            bob,
+            [82; 16],
+            Command::Page {
+                request_id: id,
+                page: 2,
+            },
+        )
+        .await;
+        fixture.handler.flush_outbox().await.unwrap();
+        let mut sent = fixture.sent().await;
+        assert_eq!(sent.len(), sent_before + 1);
+        let refusal = sent.pop().unwrap();
+        assert_eq!(
+            response(&text(&refusal)),
+            Response::Err {
+                code: ErrorCode::Invalid,
+                message: "invalid page".to_string(),
+            }
+        );
+
+        deliver(
+            &fixture,
+            alice,
+            [83; 16],
+            Command::Page {
+                request_id: id,
+                page: 2,
+            },
+        )
+        .await;
+        fixture.handler.flush_outbox().await.unwrap();
+        let sent = fixture.sent().await;
+        let envelope = Envelope::decode(&text(sent.last().unwrap())).unwrap();
+        assert_eq!(envelope.id, id);
+        assert_eq!(envelope.page, 2);
     }
 }

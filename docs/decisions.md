@@ -67,3 +67,9 @@ The handler drops a command whose token does not verify, including expired and r
 ## D12. Audit row timing
 
 The filesystem service writes the audit row immediately after the mutation in a separate statement. A crash between the two can lose the audit row or leave a mutation unrecorded. The Phase 4 outbox transaction will wrap the state change and the audit row together, and the audit test moves with it.
+
+## D13. Command replay and the outbox
+
+The outbox commits response pages after the filesystem mutation, not in the same transaction. A crash between the two replays the memo on the next poll. Chat writes carry the request id and a unique `(node_id, request_id)` key, so a replay stores one line. The other mutations replay to a state-correct result with an error response (`file exists`, `not found`), which the client resolves by reading the path. A full transaction wrap stays a Phase 6 hardening item.
+
+A failed send records an attempt and waits before the next try. The first retry is immediate, then the delay starts at 30 seconds and doubles up to an hour. Fee accounting per send is deferred to Phase 6 because a transport send returns a transaction id, not a fee; the wallet summary holds the fee.

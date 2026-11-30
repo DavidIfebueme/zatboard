@@ -14,6 +14,7 @@ pub struct CoordinatorConfig {
     pub hourly_command_limit: u32,
     pub failed_attempt_limit: u32,
     pub lockout_seconds: i64,
+    pub balance_floor_zat: u64,
 }
 
 impl Default for CoordinatorConfig {
@@ -28,6 +29,7 @@ impl Default for CoordinatorConfig {
             hourly_command_limit: 60,
             failed_attempt_limit: 3,
             lockout_seconds: 3600,
+            balance_floor_zat: 5_000_000,
         }
     }
 }
@@ -85,6 +87,7 @@ impl CoordinatorConfig {
                     config.failed_attempt_limit = parse_positive_u32(key, value)?
                 }
                 "lockout_seconds" => config.lockout_seconds = parse_positive_i64(key, value)?,
+                "balance_floor_zat" => config.balance_floor_zat = parse_u64(key, value)?,
                 other => return Err(ConfigError::UnknownKey(other.to_string())),
             }
         }
@@ -97,7 +100,8 @@ impl CoordinatorConfig {
         }
         let text = format!(
             "data_dir={}\nindexer={}\nchain={}\nfinality_depth={}\nrescan_depth={}\n\
-             daily_challenge_limit={}\nhourly_command_limit={}\nfailed_attempt_limit={}\nlockout_seconds={}\n",
+             daily_challenge_limit={}\nhourly_command_limit={}\nfailed_attempt_limit={}\nlockout_seconds={}\n\
+             balance_floor_zat={}\n",
             self.data_dir.display(),
             self.indexer,
             self.chain,
@@ -106,7 +110,8 @@ impl CoordinatorConfig {
             self.daily_challenge_limit,
             self.hourly_command_limit,
             self.failed_attempt_limit,
-            self.lockout_seconds
+            self.lockout_seconds,
+            self.balance_floor_zat
         );
         fs::write(path, text).map_err(ConfigError::Write)?;
         secure(path)
@@ -159,6 +164,13 @@ fn parse_positive_i64(key: &str, value: &str) -> Result<i64, ConfigError> {
     Ok(parsed)
 }
 
+fn parse_u64(key: &str, value: &str) -> Result<u64, ConfigError> {
+    value.parse::<u64>().map_err(|_| ConfigError::InvalidValue {
+        key: key.to_string(),
+        value: value.to_string(),
+    })
+}
+
 #[cfg(unix)]
 fn secure(path: &Path) -> Result<(), ConfigError> {
     use std::os::unix::fs::PermissionsExt;
@@ -209,6 +221,7 @@ mod tests {
             hourly_command_limit: 30,
             failed_attempt_limit: 5,
             lockout_seconds: 900,
+            balance_floor_zat: 2_000_000,
         };
         config.save(&path).unwrap();
         assert_eq!(CoordinatorConfig::load(&path).unwrap(), config);
