@@ -209,6 +209,7 @@ async fn registers_authenticates_and_reports_whoami() {
         .await
         .expect("coordinator address");
 
+    let display_name = format!("live{}", now_seconds() % 1_000_000);
     let register_id = next_id();
     let register = request(
         Kind::Register,
@@ -216,7 +217,7 @@ async fn registers_authenticates_and_reports_whoami() {
         ZERO_TOKEN,
         Body::Register {
             reply: client_address.clone(),
-            name: "liveuser".to_string(),
+            name: display_name.clone(),
             invite,
         },
     );
@@ -311,10 +312,10 @@ async fn registers_authenticates_and_reports_whoami() {
         other => panic!("expected an ok response, got {other:?}"),
     };
     let user = store
-        .user_by_name("liveuser")
+        .user_by_name(&display_name)
         .expect("failed to look up the live user")
         .expect("the live user was not stored");
-    assert_eq!(data, format!("id={} name=liveuser", user.id));
+    assert_eq!(data, format!("id={} name={}", user.id, display_name));
 
     zatboard::admin::init_admin(
         &store,
