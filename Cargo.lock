@@ -2949,6 +2949,8 @@ dependencies = [
  "async-trait",
  "base64",
  "http",
+ "lightwallet-protocol",
+ "sha2 0.10.9",
  "tempfile",
  "thiserror",
  "tokio",

@@ -19,9 +19,9 @@ pub struct InboundMemo {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct SentBatch {
+pub struct SentMemo {
     pub to: String,
-    pub memos: Vec<Vec<u8>>,
+    pub memo: Vec<u8>,
     pub txid: TxId,
 }
 
@@ -39,11 +39,11 @@ pub enum TransportError {
 pub trait MemoTransport: Send + Sync {
     async fn own_address(&self) -> Result<String, TransportError>;
     async fn balance_zat(&self) -> Result<u64, TransportError>;
-    async fn tip_height(&self) -> Result<u32, TransportError>;
+    async fn synced_height(&self) -> Result<u32, TransportError>;
     async fn block_hash(&self, height: u32) -> Result<[u8; 32], TransportError>;
     async fn sync(&self) -> Result<(), TransportError>;
     async fn received_since(&self, height: u32) -> Result<Vec<InboundMemo>, TransportError>;
-    async fn send(&self, to: &str, memos: &[Vec<u8>]) -> Result<TxId, TransportError>;
+    async fn send(&self, to: &str, memo: &[u8]) -> Result<TxId, TransportError>;
 }
 
 #[derive(Debug)]
@@ -53,7 +53,7 @@ struct FakeState {
     tip: u32,
     blocks: HashMap<u32, [u8; 32]>,
     inbound: Vec<InboundMemo>,
-    sent: Vec<SentBatch>,
+    sent: Vec<SentMemo>,
 }
 
 #[derive(Debug, Clone)]
@@ -91,7 +91,7 @@ impl FakeTransport {
         self.state.lock().await.inbound.push(memo);
     }
 
-    pub async fn sent(&self) -> Vec<SentBatch> {
+    pub async fn sent(&self) -> Vec<SentMemo> {
         self.state.lock().await.sent.clone()
     }
 
@@ -110,7 +110,7 @@ impl MemoTransport for FakeTransport {
         Ok(self.state.lock().await.balance)
     }
 
-    async fn tip_height(&self) -> Result<u32, TransportError> {
+    async fn synced_height(&self) -> Result<u32, TransportError> {
         Ok(self.state.lock().await.tip)
     }
 
@@ -137,18 +137,18 @@ impl MemoTransport for FakeTransport {
             .collect())
     }
 
-    async fn send(&self, to: &str, memos: &[Vec<u8>]) -> Result<TxId, TransportError> {
+    async fn send(&self, to: &str, memo: &[u8]) -> Result<TxId, TransportError> {
         if to.is_empty() {
             return Err(TransportError::Recipient("empty address".to_string()));
         }
-        if memos.is_empty() {
-            return Err(TransportError::Send("empty memo batch".to_string()));
+        if memo.is_empty() {
+            return Err(TransportError::Send("empty memo".to_string()));
         }
         let txid = TxId(format!("fake-{}", NEXT_TX.fetch_add(1, Ordering::Relaxed)));
         let mut state = self.state.lock().await;
-        state.sent.push(SentBatch {
+        state.sent.push(SentMemo {
             to: to.to_string(),
-            memos: memos.to_vec(),
+            memo: memo.to_vec(),
             txid: txid.clone(),
         });
         Ok(txid)
