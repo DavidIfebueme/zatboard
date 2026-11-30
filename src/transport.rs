@@ -44,6 +44,9 @@ pub trait MemoTransport: Send + Sync {
     async fn sync(&self) -> Result<(), TransportError>;
     async fn received_since(&self, height: u32) -> Result<Vec<InboundMemo>, TransportError>;
     async fn send(&self, to: &str, memo: &[u8]) -> Result<TxId, TransportError>;
+    fn indexer_protocol(&self) -> Option<String> {
+        None
+    }
 }
 
 #[derive(Debug)]

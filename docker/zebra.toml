@@ -1,0 +1,6 @@
+[network]
+network = "Testnet"
+
+[rpc]
+listen_addr = "0.0.0.0:8232"
+lightwalletd_listen_addr = "0.0.0.0:9067"

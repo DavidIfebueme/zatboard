@@ -29,6 +29,7 @@ pub struct ZingolibTransport {
     client: Mutex<LightClient>,
     chain: Mutex<ChainView>,
     synced_height: Mutex<Option<u32>>,
+    protocol: String,
 }
 
 impl ZingolibTransport {
@@ -69,6 +70,7 @@ impl ZingolibTransport {
                 hashes: HashMap::new(),
             }),
             synced_height: Mutex::new(None),
+            protocol: info.lightwallet_protocol_version.clone(),
         })
     }
 }
@@ -200,6 +202,10 @@ impl MemoTransport for ZingolibTransport {
             }
         }
         Ok(memos)
+    }
+
+    fn indexer_protocol(&self) -> Option<String> {
+        Some(self.protocol.clone())
     }
 
     async fn send(&self, to: &str, memo: &[u8]) -> Result<TxId, TransportError> {

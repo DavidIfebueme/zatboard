@@ -1,0 +1,12 @@
+[Unit]
+Description=Run the ZatBoard coordinator poll 30 seconds after the previous run
+Documentation=https://github.com/DavidIfebueme/zatboard/blob/master/docs/run-a-board.md
+
+[Timer]
+OnBootSec=30s
+OnUnitInactiveSec=30s
+AccuracySec=1s
+Unit=zatboard-coordinator.service
+
+[Install]
+WantedBy=timers.target

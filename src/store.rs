@@ -29,7 +29,8 @@ CREATE TABLE IF NOT EXISTS users (
     display_name TEXT NOT NULL UNIQUE COLLATE NOCASE,
     is_admin INTEGER NOT NULL DEFAULT 0,
     status TEXT NOT NULL CHECK (status IN ('pending', 'active')),
-    created_at INTEGER NOT NULL
+    created_at INTEGER NOT NULL,
+    banned_at INTEGER
 );
 CREATE TABLE IF NOT EXISTS sessions (
     token_hash BLOB PRIMARY KEY,
@@ -123,7 +124,7 @@ CREATE TABLE IF NOT EXISTS chats (
 CREATE INDEX IF NOT EXISTS chats_node_created ON chats (node_id, created_at, id);
 ";
 
-const USER_COLUMNS: &str = "id, reply_ua, display_name, is_admin, status";
+const USER_COLUMNS: &str = "id, reply_ua, display_name, is_admin, status, banned_at";
 const NODE_COLUMNS: &str =
     "id, parent_id, name, kind, owner_id, content, visibility, created_at, updated_at";
 
@@ -143,6 +144,16 @@ pub struct User {
     pub display_name: String,
     pub is_admin: bool,
     pub status: String,
+    pub banned_at: Option<i64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Invite {
+    pub created_by: Option<i64>,
+    pub created_at: i64,
+    pub expires_at: i64,
+    pub used_at: Option<i64>,
+    pub revoked_at: Option<i64>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -315,6 +326,13 @@ impl Store {
         Ok(Some(Cursor { height, block_hash }))
     }
 
+    pub fn integrity_check(&self) -> Result<String, StoreError> {
+        let connection = self.lock()?;
+        connection
+            .query_row("PRAGMA integrity_check", [], |row| row.get(0))
+            .map_err(|error| StoreError::Read(error.to_string()))
+    }
+
     pub fn set_cursor(&self, cursor: Cursor) -> Result<(), StoreError> {
         let connection = self.lock()?;
         connection
@@ -455,6 +473,33 @@ impl Store {
         Ok(updated == 1)
     }
 
+    pub fn invites(&self) -> Result<Vec<Invite>, StoreError> {
+        let connection = self.lock()?;
+        let mut statement = connection
+            .prepare(
+                "SELECT created_by, created_at, expires_at, used_at, revoked_at
+                 FROM invites
+                 ORDER BY created_at, rowid",
+            )
+            .map_err(|error| StoreError::Read(error.to_string()))?;
+        let rows = statement
+            .query_map([], |row| {
+                Ok(Invite {
+                    created_by: row.get(0)?,
+                    created_at: row.get(1)?,
+                    expires_at: row.get(2)?,
+                    used_at: row.get(3)?,
+                    revoked_at: row.get(4)?,
+                })
+            })
+            .map_err(|error| StoreError::Read(error.to_string()))?;
+        let mut invites = Vec::new();
+        for row in rows {
+            invites.push(row.map_err(|error| StoreError::Read(error.to_string()))?);
+        }
+        Ok(invites)
+    }
+
     pub fn register_user(
         &self,
         code_hash: [u8; 32],
@@ -564,6 +609,47 @@ impl Store {
             .map_err(|error| StoreError::Read(error.to_string()))
     }
 
+    pub fn users(&self) -> Result<Vec<User>, StoreError> {
+        let connection = self.lock()?;
+        let mut statement = connection
+            .prepare(&format!("SELECT {USER_COLUMNS} FROM users ORDER BY id"))
+            .map_err(|error| StoreError::Read(error.to_string()))?;
+        let rows = statement
+            .query_map([], user_from_row)
+            .map_err(|error| StoreError::Read(error.to_string()))?;
+        let mut users = Vec::new();
+        for row in rows {
+            users.push(row.map_err(|error| StoreError::Read(error.to_string()))?);
+        }
+        Ok(users)
+    }
+
+    pub fn set_banned(&self, user_id: i64, banned: bool, now: i64) -> Result<bool, StoreError> {
+        let mut connection = self.lock()?;
+        let transaction = connection
+            .transaction()
+            .map_err(|error| StoreError::Write(error.to_string()))?;
+        let updated = transaction
+            .execute(
+                "UPDATE users SET banned_at = ?2 WHERE id = ?1",
+                params![user_id, if banned { Some(now) } else { None }],
+            )
+            .map_err(|error| StoreError::Write(error.to_string()))?;
+        if banned {
+            transaction
+                .execute(
+                    "UPDATE sessions SET revoked_at = ?2
+                     WHERE user_id = ?1 AND revoked_at IS NULL",
+                    params![user_id, now],
+                )
+                .map_err(|error| StoreError::Write(error.to_string()))?;
+        }
+        transaction
+            .commit()
+            .map_err(|error| StoreError::Write(error.to_string()))?;
+        Ok(updated == 1)
+    }
+
     pub fn create_session(
         &self,
         token_hash: [u8; 32],
@@ -591,7 +677,8 @@ impl Store {
                  WHERE sessions.token_hash = ?1
                    AND sessions.revoked_at IS NULL
                    AND sessions.expires_at > ?2
-                   AND users.status = 'active'"
+                   AND users.status = 'active'
+                   AND users.banned_at IS NULL"
             ))
             .map_err(|error| StoreError::Read(error.to_string()))?;
         statement
@@ -1239,6 +1326,7 @@ fn user_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<User> {
         display_name: row.get(2)?,
         is_admin: row.get::<_, i64>(3)? != 0,
         status: row.get(4)?,
+        banned_at: row.get(5)?,
     })
 }
 
@@ -1377,6 +1465,12 @@ fn migrate(connection: &Connection) -> Result<(), StoreError> {
             [],
         )
         .map_err(|error| StoreError::Migration(error.to_string()))?;
+    let users = table_columns(connection, "users")?;
+    if !users.iter().any(|column| column == "banned_at") {
+        connection
+            .execute("ALTER TABLE users ADD COLUMN banned_at INTEGER", [])
+            .map_err(|error| StoreError::Migration(error.to_string()))?;
+    }
     Ok(())
 }
 
@@ -1908,5 +2002,63 @@ mod tests {
         store.record_attempt(queued[0].id, 3600).unwrap();
         assert!(store.queued_outbox().unwrap().is_empty());
         assert_eq!(store.pending_outbox().unwrap(), 1);
+    }
+
+    #[test]
+    fn integrity_check_reports_ok() {
+        let (_dir, _path, store) = open();
+        let owner = store.create_user("u1owner", "owner", false, 10).unwrap();
+        store.ensure_root(owner, 10).unwrap();
+        assert_eq!(store.integrity_check().unwrap(), "ok");
+    }
+
+    #[test]
+    fn lists_invites_with_their_lifecycle_state() {
+        let (_dir, _path, store) = open();
+        store.create_invite([1; 32], Some(7), 10, 200).unwrap();
+        store.create_invite([2; 32], None, 20, 300).unwrap();
+        store.create_invite([3; 32], None, 30, 400).unwrap();
+        store.register_user([1; 32], "u1used", "used", 40).unwrap();
+        store.revoke_invite([2; 32], 50).unwrap();
+
+        let invites = store.invites().unwrap();
+        assert_eq!(invites.len(), 3);
+        assert_eq!(invites[0].created_by, Some(7));
+        assert!(invites[0].used_at.is_some());
+        assert!(invites[1].revoked_at.is_some());
+        assert!(invites[2].used_at.is_none());
+        assert!(invites[2].revoked_at.is_none());
+    }
+
+    #[test]
+    fn bans_a_user_and_revokes_their_sessions_until_unbanned() {
+        let (_dir, _path, store) = open();
+        let user = store.create_user("u1ban", "ban", false, 10).unwrap();
+        store.create_session([1; 32], user, 20, 1_000).unwrap();
+        assert!(store.session_user([1; 32], 30).unwrap().is_some());
+
+        assert!(store.set_banned(user, true, 40).unwrap());
+        assert!(store.user_by_id(user).unwrap().unwrap().banned_at.is_some());
+        assert!(store.session_user([1; 32], 50).unwrap().is_none());
+
+        assert!(store.set_banned(user, false, 60).unwrap());
+        let restored = store.user_by_id(user).unwrap().unwrap();
+        assert!(restored.banned_at.is_none());
+        assert_eq!(restored.status, "active");
+        assert!(store.session_user([1; 32], 70).unwrap().is_none());
+        assert!(!store.set_banned(9_999, true, 80).unwrap());
+    }
+
+    #[test]
+    fn lists_users_in_id_order() {
+        let (_dir, _path, store) = open();
+        let first = store.create_user("u1first", "first", false, 10).unwrap();
+        let second = store.create_user("u1second", "second", true, 20).unwrap();
+        let users = store.users().unwrap();
+        assert_eq!(
+            users.iter().map(|user| user.id).collect::<Vec<_>>(),
+            vec![first, second]
+        );
+        assert!(users[1].is_admin);
     }
 }

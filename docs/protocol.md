@@ -95,7 +95,7 @@ An auth request envelope carries the reply address. The coordinator issues a fre
 
 ## Commands
 
-Every command carries the session token. Unknown tokens get no reply. Expired or revoked tokens that map to a known user get one error page per hour.
+Every command carries the session token. Unknown tokens get no reply. Expired or revoked tokens are dropped with no reply, because the handler cannot map them to a user without a token index that outlives the session. The per-hour error page is deferred.
 
 Each request has a random 16-byte id. The coordinator stores `(txid, memo_key)` and the request id, so a duplicate delivery or a crash retry does not re-execute the command.
 
