@@ -432,6 +432,21 @@ pub async fn wait_for_response(
     page: u8,
     timeout: Duration,
 ) -> Result<(Envelope, Response), ClientError> {
+    wait_for_matching(transport, board, timeout, |envelope| {
+        envelope.id == request_id && envelope.page == page
+    })
+    .await
+}
+
+async fn wait_for_matching<F>(
+    transport: &dyn MemoTransport,
+    board: &str,
+    timeout: Duration,
+    matches: F,
+) -> Result<(Envelope, Response), ClientError>
+where
+    F: Fn(&Envelope) -> bool,
+{
     let deadline = Instant::now() + timeout;
     loop {
         if Instant::now() >= deadline {
@@ -445,8 +460,7 @@ pub async fn wait_for_response(
             let Ok(envelope) = Envelope::decode(&memo.text) else {
                 continue;
             };
-            if envelope.kind != Kind::Response || envelope.id != request_id || envelope.page != page
-            {
+            if envelope.kind != Kind::Response || !matches(&envelope) {
                 continue;
             }
             let body = Body::decode(&envelope.body)
@@ -519,7 +533,21 @@ pub async fn execute_command(
         )
         .await?;
         let (page_envelope, page_response) =
-            wait_for_response(transport, &board.name, id, page, RESPONSE_TIMEOUT).await?;
+            wait_for_matching(transport, &board.name, RESPONSE_TIMEOUT, |candidate| {
+                (candidate.id == id && candidate.page == page) || candidate.id == fetch_id
+            })
+            .await?;
+        if page_envelope.id == fetch_id {
+            return match page_response {
+                Response::Err { code, message } => Err(ClientError::Remote {
+                    code: format!("{code:?}"),
+                    message,
+                }),
+                other => Err(ClientError::Unexpected(format!(
+                    "page {page} fetch returned {other:?}"
+                ))),
+            };
+        }
         if page_envelope.pages != envelope.pages {
             return Err(ClientError::Unexpected(format!(
                 "page {page} reports {} pages, the first page reported {}",
@@ -1188,6 +1216,7 @@ fn open_private(path: &Path) -> Result<fs::File, ClientError> {
         Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => fs::OpenOptions::new()
             .write(true)
             .truncate(true)
+            .mode(0o600)
             .open(path)
             .map_err(|error| ClientError::Write(format!("{}: {error}", path.display()))),
         Err(error) => Err(ClientError::Write(format!("{}: {error}", path.display()))),
@@ -1872,6 +1901,7 @@ mod tests {
     struct CardServer {
         transport: FakeTransport,
         pages: tokio::sync::Mutex<BTreeMap<[u8; 16], Vec<String>>>,
+        refuse_pages: bool,
     }
 
     impl CardServer {
@@ -1879,6 +1909,14 @@ mod tests {
             Self {
                 transport: FakeTransport::new(ADDRESS),
                 pages: tokio::sync::Mutex::new(BTreeMap::new()),
+                refuse_pages: false,
+            }
+        }
+
+        fn refusing() -> Self {
+            Self {
+                refuse_pages: true,
+                ..Self::new()
             }
         }
 
@@ -1903,6 +1941,10 @@ mod tests {
                     self.deliver(envelope.id, 1, &chunks).await;
                 }
                 Command::Page { request_id, page } => {
+                    if self.refuse_pages {
+                        self.deliver_error(envelope.id).await;
+                        return;
+                    }
                     let chunks = self.pages.lock().await.get(&request_id).cloned();
                     if let Some(chunks) = chunks {
                         self.deliver(request_id, page, &chunks).await;
@@ -1910,6 +1952,33 @@ mod tests {
                 }
                 _ => {}
             }
+        }
+
+        async fn deliver_error(&self, id: [u8; 16]) {
+            let body = Body::Response(Response::Err {
+                code: ErrorCode::Invalid,
+                message: "invalid page".to_string(),
+            })
+            .encode()
+            .unwrap();
+            let envelope = Envelope {
+                kind: Kind::Response,
+                flags: Flags::new(0).with(Flags::LAST_PAGE, true),
+                id,
+                token: [0u8; 16],
+                page: 1,
+                pages: 1,
+                body,
+            };
+            self.transport
+                .push_inbound(InboundMemo {
+                    txid: "reply-error".to_string(),
+                    memo_key: [0; 32],
+                    height: 1,
+                    block_hash: [0; 32],
+                    text: envelope.encode().unwrap(),
+                })
+                .await;
         }
 
         async fn deliver(&self, id: [u8; 16], page: u8, chunks: &[String]) {
@@ -1971,6 +2040,36 @@ mod tests {
             self.respond(memo).await;
             Ok(txid)
         }
+    }
+
+    #[tokio::test]
+    async fn a_refused_page_fetch_returns_the_remote_error() {
+        let server = CardServer::refusing();
+        let board = BoardConfig {
+            name: "work".to_string(),
+            address: ADDRESS.to_string(),
+            reply: Some(ADDRESS.to_string()),
+            token: Some([7; 16]),
+            protocol: PROTOCOL_VERSION,
+        };
+        let error = tokio::time::timeout(
+            Duration::from_secs(2),
+            execute_command(
+                &server,
+                &board,
+                Command::History {
+                    path: "/board".to_string(),
+                    limit: 5,
+                    before: None,
+                },
+            ),
+        )
+        .await
+        .expect("the client sees the refusal")
+        .unwrap_err();
+        assert!(
+            matches!(error, ClientError::Remote { ref message, .. } if message == "invalid page")
+        );
     }
 
     #[tokio::test]
