@@ -66,7 +66,7 @@ A decoder rejects a truncated body, an unknown tag, a string that is not valid U
 
 ## Size budget
 
-A memo is at most 512 bytes. Base64 expands by 4/3, so the raw envelope is at most 384 bytes. The header is 38 bytes, leaving 346 bytes for the body. The frame allows 346. The response builder budgets 340.
+A memo is at most 512 bytes. Base64 expands by 4/3, so the raw envelope is at most 384 bytes. The header is 38 bytes, leaving 346 bytes for the body. The frame allows 346. The response builder budgets 342.
 
 A maximum `Write` with a 96-byte path and 200-byte content encodes to 303 body bytes, inside the budget.
 

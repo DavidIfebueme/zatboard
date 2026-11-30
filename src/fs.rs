@@ -245,9 +245,19 @@ impl Fs {
         Ok("removed".to_string())
     }
 
-    pub fn chat(&self, user: &User, path: &str, text: &str, now: i64) -> Result<String, FsError> {
+    pub fn chat(
+        &self,
+        user: &User,
+        path: &str,
+        request_id: [u8; 16],
+        text: &str,
+        now: i64,
+    ) -> Result<String, FsError> {
         if text.len() > MAX_CONTENT_BYTES {
             return Err(FsError::TooLarge);
+        }
+        if text.contains('\n') || text.contains('\r') {
+            return Err(FsError::Invalid("newline not allowed".to_string()));
         }
         let path = Path::parse(path)?;
         let folder = self.resolve(&path)?;
@@ -260,7 +270,8 @@ impl Fs {
         if !self.can_write(user, &folder)? {
             return Err(FsError::Denied);
         }
-        self.store.add_chat(folder.id, user.id, text, now)?;
+        self.store
+            .add_chat(folder.id, user.id, request_id, text, now)?;
         self.store
             .audit(Some(user.id), "fs.chat", Some(&path.display()), now)?;
         Ok("posted".to_string())
@@ -282,7 +293,7 @@ impl Fs {
             return Err(FsError::Invalid("not a directory".to_string()));
         }
         if limit == 0 {
-            return Ok(String::new());
+            return Ok(EMPTY_HISTORY.to_string());
         }
         let lines = self.store.history(folder.id, u32::from(limit), before)?;
         if lines.is_empty() {

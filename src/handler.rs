@@ -319,7 +319,9 @@ impl Handler {
                 fs_response(self.fs.write(&user, &path, &data, force, now))
             }
             Command::Rm { path } => fs_response(self.fs.rm(&user, &path, now)),
-            Command::Chat { path, text } => fs_response(self.fs.chat(&user, &path, &text, now)),
+            Command::Chat { path, text } => {
+                fs_response(self.fs.chat(&user, &path, envelope.id, &text, now))
+            }
             Command::History {
                 path,
                 limit,
@@ -371,13 +373,13 @@ impl Handler {
     pub async fn flush_outbox(&self) -> Result<OutboxReport, HandlerError> {
         let mut report = OutboxReport::default();
         let floor = self.config.balance_floor_zat;
-        if floor > 0 && self.transport.balance_zat().await? < floor {
-            report.pending = self.store.pending_outbox()?;
-            report.blocked = true;
-            report.last_error = Some(format!("balance below floor of {floor} zats"));
-            return Ok(report);
-        }
         for page in self.store.queued_outbox()? {
+            if floor > 0 && self.transport.balance_zat().await? < floor {
+                report.pending = self.store.pending_outbox()?;
+                report.blocked = true;
+                report.last_error = Some(format!("balance below floor of {floor} zats"));
+                return Ok(report);
+            }
             let Some(user) = self.store.user_by_id(page.user_id)? else {
                 return Err(
                     StoreError::Write(format!("outbox row {} has no user", page.id)).into(),
@@ -393,7 +395,8 @@ impl Handler {
                     report.sent += 1;
                 }
                 Err(error) => {
-                    self.store.record_attempt(page.id)?;
+                    self.store
+                        .record_attempt(page.id, backoff_seconds(page.attempts))?;
                     report.pending = self.store.pending_outbox()?;
                     report.last_error = Some(error.to_string());
                     return Ok(report);
@@ -456,6 +459,14 @@ pub struct OutboxReport {
     pub pending: u32,
     pub blocked: bool,
     pub last_error: Option<String>,
+}
+
+fn backoff_seconds(attempts: u32) -> i64 {
+    if attempts == 0 {
+        return 0;
+    }
+    let exponent = i64::from(attempts.min(7));
+    (30 * (1 << exponent)).min(3600)
 }
 
 fn build_pages(id: [u8; 16], response: Response) -> Result<Vec<PageText>, HandlerError> {
@@ -1481,6 +1492,66 @@ mod tests {
         assert!(!sent.blocked);
         assert_eq!(sent.sent, 1);
         assert_eq!(fixture.sent().await.len(), 1);
+    }
+
+    #[test]
+    fn an_oversized_payload_is_capped_with_a_marker() {
+        let data = "y".repeat(20_000);
+        let chunks = split_pages(&data);
+        assert_eq!(chunks.len(), MAX_PAGES);
+        assert!(chunks.last().unwrap().ends_with(TRUNCATION_MARKER));
+        assert!(chunks.iter().all(|chunk| chunk.len() <= PAGE_DATA_BYTES));
+    }
+
+    #[test]
+    fn paging_splits_on_character_boundaries() {
+        let data = "é".repeat(400);
+        let chunks = split_pages(&data);
+        assert!(chunks.len() > 1);
+        assert!(chunks.iter().all(|chunk| chunk.len() <= PAGE_DATA_BYTES));
+        assert_eq!(chunks.concat(), data);
+    }
+
+    #[tokio::test]
+    async fn a_five_kilobyte_history_arrives_complete() {
+        let fixture = Fixture::new(HandlerConfig {
+            hourly_command_limit: 500,
+            ..config()
+        });
+        board(&fixture);
+        let (_, token) = session(&fixture, ALICE, "alice");
+        let body = "z".repeat(42);
+        for index in 0..92u8 {
+            run(
+                &fixture,
+                token,
+                [100 + index; 16],
+                Command::Chat {
+                    path: "/board".to_string(),
+                    text: format!("{body}{index:02}"),
+                },
+            )
+            .await;
+        }
+        let id = [210; 16];
+        deliver(
+            &fixture,
+            token,
+            id,
+            Command::History {
+                path: "/board".to_string(),
+                limit: 200,
+                before: None,
+            },
+        )
+        .await;
+        fixture.handler.flush_outbox().await.unwrap();
+        let pages = page_payloads(&fixture.sent().await, id);
+        let assembled: String = pages.iter().map(|(_, _, _, data)| data.as_str()).collect();
+        assert!(pages.len() > 1);
+        assert!(assembled.len() > 5_000);
+        assert!(assembled.contains(&format!("{body}00")));
+        assert!(assembled.contains(&format!("{body}91")));
     }
 
     #[test]
