@@ -1,5 +1,6 @@
 pub mod admin;
 pub mod body;
+pub mod client;
 pub mod config;
 pub mod cursor;
 pub mod envelope;
