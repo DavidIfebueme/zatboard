@@ -1,6 +1,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::env;
 use std::fs;
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
@@ -93,7 +94,7 @@ impl ClientConfig {
 pub struct BoardConfig {
     pub name: String,
     pub address: String,
-    pub reply: String,
+    pub reply: Option<String>,
     pub token: Option<[u8; 16]>,
     pub protocol: u8,
 }
@@ -113,7 +114,13 @@ impl BoardConfig {
             match key {
                 "name" => name = Some(non_empty(key, value)?.to_string()),
                 "address" => address = Some(non_empty(key, value)?.to_string()),
-                "reply" => reply = Some(non_empty(key, value)?.to_string()),
+                "reply" => {
+                    reply = if value.is_empty() {
+                        None
+                    } else {
+                        Some(non_empty(key, value)?.to_string())
+                    }
+                }
                 "token" => {
                     token = if value.is_empty() {
                         None
@@ -133,7 +140,6 @@ impl BoardConfig {
         }
         let name = name.ok_or_else(|| ClientError::Missing("board name".to_string()))?;
         let address = address.ok_or_else(|| ClientError::Missing("board address".to_string()))?;
-        let reply = reply.ok_or_else(|| ClientError::Missing("reply address".to_string()))?;
         let protocol = protocol.ok_or_else(|| ClientError::Missing("protocol".to_string()))?;
         validate_board_name(&name)?;
         if protocol != PROTOCOL_VERSION {
@@ -163,9 +169,10 @@ impl BoardConfig {
             .token
             .map(|token| encode_token(&token))
             .unwrap_or_default();
+        let reply = self.reply.as_deref().unwrap_or("");
         let text = format!(
             "name={}\naddress={}\nreply={}\ntoken={}\nprotocol={}\n",
-            self.name, self.address, self.reply, token, self.protocol
+            self.name, self.address, reply, token, self.protocol
         );
         write_private(path, &text)
     }
@@ -268,6 +275,115 @@ pub fn validate_board_name(name: &str) -> Result<(), ClientError> {
     Ok(())
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BoardCard {
+    pub name: String,
+    pub address: String,
+    pub invite: Option<String>,
+    pub version: u8,
+}
+
+pub fn parse_board_card(uri: &str) -> Result<BoardCard, ClientError> {
+    let rest = uri
+        .strip_prefix("zatboard://")
+        .ok_or_else(|| ClientError::BoardCard("scheme must be zatboard://".to_string()))?;
+    let (host, query) = rest
+        .split_once('?')
+        .ok_or_else(|| ClientError::BoardCard("a board card needs a query string".to_string()))?;
+    if host != "join" {
+        return Err(ClientError::BoardCard(format!(
+            "unsupported board card host: {host}"
+        )));
+    }
+    let mut name = None;
+    let mut address = None;
+    let mut invite = None;
+    let mut version = None;
+    for pair in query.split('&') {
+        if pair.is_empty() {
+            continue;
+        }
+        let Some((key, value)) = pair.split_once('=') else {
+            return Err(ClientError::BoardCard(format!(
+                "missing value for board card field: {pair}"
+            )));
+        };
+        let value = percent_decode(value)?;
+        match key {
+            "name" => set_card_field(&mut name, value, key)?,
+            "address" => set_card_field(&mut address, value, key)?,
+            "invite" => set_card_field(&mut invite, value, key)?,
+            "v" => set_card_field(&mut version, value, key)?,
+            other => {
+                return Err(ClientError::BoardCard(format!(
+                    "unknown board card field: {other}"
+                )))
+            }
+        }
+    }
+    let version = version.ok_or_else(|| ClientError::BoardCard("missing field: v".to_string()))?;
+    let version = version
+        .parse::<u8>()
+        .map_err(|_| ClientError::BoardCard(format!("invalid board card version: {version}")))?;
+    if version != PROTOCOL_VERSION {
+        return Err(ClientError::BoardCard(format!(
+            "unsupported board card version: {version}"
+        )));
+    }
+    let name = name.ok_or_else(|| ClientError::BoardCard("missing field: name".to_string()))?;
+    validate_board_name(&name)?;
+    let address =
+        address.ok_or_else(|| ClientError::BoardCard("missing field: address".to_string()))?;
+    Ok(BoardCard {
+        name,
+        address,
+        invite: invite.filter(|value| !value.is_empty()),
+        version,
+    })
+}
+
+fn set_card_field(slot: &mut Option<String>, value: String, key: &str) -> Result<(), ClientError> {
+    if slot.replace(value).is_some() {
+        return Err(ClientError::BoardCard(format!(
+            "duplicate board card field: {key}"
+        )));
+    }
+    Ok(())
+}
+
+fn percent_decode(text: &str) -> Result<String, ClientError> {
+    let bytes = text.as_bytes();
+    let mut decoded = Vec::with_capacity(bytes.len());
+    let mut index = 0;
+    while index < bytes.len() {
+        if bytes[index] == b'%' {
+            let high = bytes.get(index + 1).copied().and_then(card_hex);
+            let low = bytes.get(index + 2).copied().and_then(card_hex);
+            let (Some(high), Some(low)) = (high, low) else {
+                return Err(ClientError::BoardCard(format!(
+                    "invalid percent escape: {text}"
+                )));
+            };
+            decoded.push((high << 4) | low);
+            index += 3;
+        } else {
+            decoded.push(bytes[index]);
+            index += 1;
+        }
+    }
+    String::from_utf8(decoded)
+        .map_err(|_| ClientError::BoardCard(format!("not UTF-8 after decoding: {text}")))
+}
+
+fn card_hex(byte: u8) -> Option<u8> {
+    match byte {
+        b'0'..=b'9' => Some(byte - b'0'),
+        b'a'..=b'f' => Some(byte - b'a' + 10),
+        b'A'..=b'F' => Some(byte - b'A' + 10),
+        _ => None,
+    }
+}
+
 pub fn new_request_id() -> [u8; 16] {
     let mut id = [0u8; 16];
     OsRng.fill_bytes(&mut id);
@@ -311,6 +427,7 @@ pub async fn send_request(
 
 pub async fn wait_for_response(
     transport: &dyn MemoTransport,
+    board: &str,
     request_id: [u8; 16],
     page: u8,
     timeout: Duration,
@@ -320,6 +437,7 @@ pub async fn wait_for_response(
         if Instant::now() >= deadline {
             return Err(ClientError::Timeout {
                 seconds: timeout.as_secs(),
+                board: board.to_string(),
             });
         }
         transport.sync().await?;
@@ -346,6 +464,7 @@ pub async fn wait_for_response(
 
 pub async fn exchange(
     transport: &dyn MemoTransport,
+    board: &str,
     to: &str,
     kind: Kind,
     token: [u8; 16],
@@ -353,7 +472,7 @@ pub async fn exchange(
 ) -> Result<Response, ClientError> {
     let id = new_request_id();
     send_request(transport, to, kind, id, token, body).await?;
-    let (_, response) = wait_for_response(transport, id, 1, RESPONSE_TIMEOUT).await?;
+    let (_, response) = wait_for_response(transport, board, id, 1, RESPONSE_TIMEOUT).await?;
     Ok(response)
 }
 
@@ -375,7 +494,8 @@ pub async fn execute_command(
         Body::Command(command),
     )
     .await?;
-    let (envelope, response) = wait_for_response(transport, id, 1, RESPONSE_TIMEOUT).await?;
+    let (envelope, response) =
+        wait_for_response(transport, &board.name, id, 1, RESPONSE_TIMEOUT).await?;
     let Response::Ok { data } = response else {
         return Ok(response);
     };
@@ -385,11 +505,12 @@ pub async fn execute_command(
     let mut assembler = PageAssembler::new(envelope.pages)?;
     assembler.push(1, &data)?;
     while let Some(page) = assembler.next_page() {
+        let fetch_id = new_request_id();
         send_request(
             transport,
             &board.address,
             Kind::Command,
-            id,
+            fetch_id,
             token,
             Body::Command(Command::Page {
                 request_id: id,
@@ -398,7 +519,7 @@ pub async fn execute_command(
         )
         .await?;
         let (page_envelope, page_response) =
-            wait_for_response(transport, id, page, RESPONSE_TIMEOUT).await?;
+            wait_for_response(transport, &board.name, id, page, RESPONSE_TIMEOUT).await?;
         if page_envelope.pages != envelope.pages {
             return Err(ClientError::Unexpected(format!(
                 "page {page} reports {} pages, the first page reported {}",
@@ -486,6 +607,10 @@ pub enum CliCommand {
         board: Option<String>,
     },
     BoardsList,
+    BoardsAdd {
+        name: String,
+        address: String,
+    },
     BoardsUse {
         name: String,
     },
@@ -638,7 +763,7 @@ fn parse_status(rest: &[String]) -> Result<CliCommand, ClientError> {
 fn parse_boards(rest: &[String]) -> Result<CliCommand, ClientError> {
     let Some(subcommand) = rest.first() else {
         return Err(ClientError::Message(
-            "usage: zatboard boards list|use NAME".to_string(),
+            "usage: zatboard boards add --board NAME --address UA | list | use NAME".to_string(),
         ));
     };
     match subcommand.as_str() {
@@ -650,6 +775,13 @@ fn parse_boards(rest: &[String]) -> Result<CliCommand, ClientError> {
                 )));
             }
             Ok(CliCommand::BoardsList)
+        }
+        "add" => {
+            let args = ParsedArgs::parse(&rest[1..], &[("--board", true), ("--address", true)])?;
+            Ok(CliCommand::BoardsAdd {
+                name: required_board(&args)?,
+                address: required_value(&args, "--address")?,
+            })
         }
         "use" => {
             let name = rest
@@ -671,21 +803,91 @@ fn parse_boards(rest: &[String]) -> Result<CliCommand, ClientError> {
 }
 
 fn parse_join(rest: &[String]) -> Result<CliCommand, ClientError> {
+    let (positional_card, flags) = split_join_card(rest)?;
     let args = ParsedArgs::parse(
-        rest,
+        &flags,
         &[
             ("--board", true),
             ("--address", true),
             ("--invite", true),
             ("--name", true),
+            ("--card", true),
         ],
     )?;
+    let flag_card = args.value("--card").map(str::to_string);
+    let card_uri = match (positional_card, flag_card) {
+        (Some(_), Some(_)) => {
+            return Err(ClientError::Message(
+                "pass the board card once, as an argument or with --card".to_string(),
+            ))
+        }
+        (Some(uri), None) | (None, Some(uri)) => Some(uri),
+        (None, None) => None,
+    };
+    let card = card_uri.map(|uri| parse_board_card(&uri)).transpose()?;
+    let board = match args.value("--board") {
+        Some(name) => {
+            validate_board_name(name)?;
+            name.to_string()
+        }
+        None => card
+            .as_ref()
+            .map(|card| card.name.clone())
+            .ok_or_else(|| ClientError::Missing("--board or a board card".to_string()))?,
+    };
+    let address = match args.value("--address") {
+        Some(value) => non_empty_arg("--address", value)?,
+        None => card
+            .as_ref()
+            .map(|card| card.address.clone())
+            .ok_or_else(|| ClientError::Missing("--address or a board card".to_string()))?,
+    };
+    let invite = match args.value("--invite") {
+        Some(value) => non_empty_arg("--invite", value)?,
+        None => card
+            .as_ref()
+            .and_then(|card| card.invite.clone())
+            .ok_or_else(|| {
+                ClientError::Missing("--invite or an invite in the board card".to_string())
+            })?,
+    };
     Ok(CliCommand::Join {
-        board: required_board(&args)?,
-        address: required_value(&args, "--address")?,
-        invite: required_value(&args, "--invite")?,
+        board,
+        address,
+        invite,
         name: required_value(&args, "--name")?,
     })
+}
+
+fn split_join_card(rest: &[String]) -> Result<(Option<String>, Vec<String>), ClientError> {
+    let value_flags = ["--board", "--address", "--invite", "--name", "--card"];
+    let mut card = None;
+    let mut flags = Vec::new();
+    let mut index = 0;
+    while index < rest.len() {
+        let token = &rest[index];
+        if token.starts_with("--") {
+            flags.push(token.clone());
+            if value_flags.contains(&token.as_str()) {
+                let value = rest
+                    .get(index + 1)
+                    .ok_or_else(|| ClientError::Message(format!("missing value for {token}")))?;
+                flags.push(value.clone());
+                index += 2;
+            } else {
+                index += 1;
+            }
+            continue;
+        }
+        if card.is_some() {
+            return Err(ClientError::Message(format!(
+                "unexpected argument after the board card: {token}"
+            )));
+        }
+        card = Some(token.clone());
+        index += 1;
+    }
+    Ok((card, flags))
 }
 
 fn parse_login(rest: &[String]) -> Result<CliCommand, ClientError> {
@@ -967,9 +1169,39 @@ pub fn write_private(path: &Path, contents: &str) -> Result<(), ClientError> {
     {
         ensure_private_dir(parent)?;
     }
-    fs::write(path, contents)
+    let mut file = open_private(path)?;
+    file.write_all(contents.as_bytes())
         .map_err(|error| ClientError::Write(format!("{}: {error}", path.display())))?;
     secure_file(path)
+}
+
+#[cfg(unix)]
+fn open_private(path: &Path) -> Result<fs::File, ClientError> {
+    use std::os::unix::fs::OpenOptionsExt;
+    match fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(path)
+    {
+        Ok(file) => Ok(file),
+        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => fs::OpenOptions::new()
+            .write(true)
+            .truncate(true)
+            .open(path)
+            .map_err(|error| ClientError::Write(format!("{}: {error}", path.display()))),
+        Err(error) => Err(ClientError::Write(format!("{}: {error}", path.display()))),
+    }
+}
+
+#[cfg(not(unix))]
+fn open_private(path: &Path) -> Result<fs::File, ClientError> {
+    fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .open(path)
+        .map_err(|error| ClientError::Write(format!("{}: {error}", path.display())))
 }
 
 fn read_text(path: &Path) -> Result<String, ClientError> {
@@ -1100,6 +1332,8 @@ pub enum ClientError {
     UnknownBoard(String),
     #[error("board already exists: {0}")]
     BoardExists(String),
+    #[error("invalid board card: {0}")]
+    BoardCard(String),
     #[error("invalid board name: {0}")]
     BoardName(String),
     #[error("board file {path} does not name {name}")]
@@ -1118,8 +1352,8 @@ pub enum ClientError {
     Envelope(String),
     #[error("error {code}: {message}")]
     Remote { code: String, message: String },
-    #[error("the coordinator did not reply within {seconds}s; if the session expired, run zatboard login")]
-    Timeout { seconds: u64 },
+    #[error("the coordinator did not reply within {seconds}s; if the session expired, run zatboard login --board {board}")]
+    Timeout { seconds: u64, board: String },
     #[error("page {page} of {pages} arrived out of order")]
     PageOrder { page: u8, pages: u8 },
     #[error("unexpected response: {0}")]
@@ -1129,6 +1363,7 @@ pub enum ClientError {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::transport::{FakeTransport, InboundMemo, TxId};
     use tempfile::tempdir;
 
     const ADDRESS: &str = "utest10c5kutapazdnf8ztl3pu43nkfsjx89fy3uuff8tsmxm6s86j37pe7uz94z5jhkl49pqe8yz75rlsaygexk6jpaxwx0esjr8wm5ut7d5s";
@@ -1139,6 +1374,9 @@ mod tests {
 
     #[test]
     fn parses_every_command() {
+        let card =
+            format!("zatboard://join?name=My%20Board&address={ADDRESS}&v=1&invite=ABCDEFGHJK");
+        let card_without_invite = format!("zatboard://join?name=My%20Board&address={ADDRESS}&v=1");
         let cases: Vec<(Vec<&str>, CliCommand)> = vec![
             (vec!["--help"], CliCommand::Help),
             (vec!["help"], CliCommand::Help),
@@ -1175,6 +1413,13 @@ mod tests {
             ),
             (vec!["boards", "list"], CliCommand::BoardsList),
             (
+                vec!["boards", "add", "--board", "work", "--address", ADDRESS],
+                CliCommand::BoardsAdd {
+                    name: "work".to_string(),
+                    address: ADDRESS.to_string(),
+                },
+            ),
+            (
                 vec!["boards", "use", "work"],
                 CliCommand::BoardsUse {
                     name: "work".to_string(),
@@ -1194,6 +1439,32 @@ mod tests {
                 ],
                 CliCommand::Join {
                     board: "work".to_string(),
+                    address: ADDRESS.to_string(),
+                    invite: "ABCDEFGHJK".to_string(),
+                    name: "alice".to_string(),
+                },
+            ),
+            (
+                vec!["join", card.as_str(), "--name", "alice"],
+                CliCommand::Join {
+                    board: "My Board".to_string(),
+                    address: ADDRESS.to_string(),
+                    invite: "ABCDEFGHJK".to_string(),
+                    name: "alice".to_string(),
+                },
+            ),
+            (
+                vec![
+                    "join",
+                    "--card",
+                    card_without_invite.as_str(),
+                    "--invite",
+                    "ABCDEFGHJK",
+                    "--name",
+                    "alice",
+                ],
+                CliCommand::Join {
+                    board: "My Board".to_string(),
                     address: ADDRESS.to_string(),
                     invite: "ABCDEFGHJK".to_string(),
                     name: "alice".to_string(),
@@ -1352,6 +1623,9 @@ mod tests {
             vec!["ls", "extra"],
             vec!["boards"],
             vec!["boards", "list", "extra"],
+            vec!["boards", "add", "--board", "work"],
+            vec!["boards", "add", "--address", "u1example"],
+            vec!["boards", "add", "--board", "a/b", "--address", "u1example"],
             vec!["boards", "use"],
             vec!["boards", "use", "a/b"],
             vec!["boards", "use", "one", "two"],
@@ -1376,6 +1650,68 @@ mod tests {
     }
 
     #[test]
+    fn parses_board_cards_and_rejects_bad_ones() {
+        let card = parse_board_card(&format!(
+            "zatboard://join?name=My%20Board&address={ADDRESS}&v=1&invite=ABCD-EFGH-JK"
+        ))
+        .unwrap();
+        assert_eq!(
+            card,
+            BoardCard {
+                name: "My Board".to_string(),
+                address: ADDRESS.to_string(),
+                invite: Some("ABCD-EFGH-JK".to_string()),
+                version: 1,
+            }
+        );
+
+        let decoded = parse_board_card(&format!(
+            "zatboard://join?name=Zat%2DBoard&address={ADDRESS}&v=1"
+        ))
+        .unwrap();
+        assert_eq!(decoded.name, "Zat-Board");
+        assert_eq!(decoded.invite, None);
+
+        for uri in [
+            format!("https://join?name=a&address={ADDRESS}&v=1"),
+            format!("zatboard://join?name=a&address={ADDRESS}"),
+            format!("zatboard://join?name=a&address={ADDRESS}&v=2"),
+            format!("zatboard://join?name=a&address={ADDRESS}&v=x"),
+            format!("zatboard://join?name=a&address={ADDRESS}&v=1&v=1"),
+            format!("zatboard://join?name=a&address={ADDRESS}&v=1&extra=x"),
+            format!("zatboard://join?name=a%zz&address={ADDRESS}&v=1"),
+            format!("zatboard://join?name=a/b&address={ADDRESS}&v=1"),
+            format!("zatboard://join?address={ADDRESS}&v=1"),
+            "zatboard://join?name=a&v=1".to_string(),
+        ] {
+            assert!(parse_board_card(&uri).is_err(), "{uri}");
+        }
+
+        let uri = format!("zatboard://join?name=My%20Board&address={ADDRESS}&v=1");
+        assert!(parse_command(&args(&[
+            "join",
+            &uri,
+            "--invite",
+            "ABCDEFGHJK",
+            "--name",
+            "alice"
+        ]))
+        .is_ok());
+        assert!(parse_command(&args(&["join", &uri, "--name", "alice"])).is_err());
+        assert!(parse_command(&args(&[
+            "join",
+            &uri,
+            "--card",
+            &uri,
+            "--invite",
+            "ABCDEFGHJK",
+            "--name",
+            "alice"
+        ]))
+        .is_err());
+    }
+
+    #[test]
     fn round_trips_client_and_board_configs() {
         let dir = tempdir().unwrap();
         let config = ClientConfig {
@@ -1391,7 +1727,7 @@ mod tests {
         let board = BoardConfig {
             name: "work".to_string(),
             address: ADDRESS.to_string(),
-            reply: ADDRESS.to_string(),
+            reply: Some(ADDRESS.to_string()),
             token: Some([0xab; 16]),
             protocol: PROTOCOL_VERSION,
         };
@@ -1408,6 +1744,17 @@ mod tests {
         };
         logged_out.save(&board_path).unwrap();
         assert_eq!(BoardConfig::load(&board_path).unwrap(), logged_out);
+
+        let added = BoardConfig {
+            name: "draft".to_string(),
+            address: ADDRESS.to_string(),
+            reply: None,
+            token: None,
+            protocol: PROTOCOL_VERSION,
+        };
+        let added_path = dir.path().join("boards").join("draft.conf");
+        added.save(&added_path).unwrap();
+        assert_eq!(BoardConfig::load(&added_path).unwrap(), added);
     }
 
     #[test]
@@ -1448,7 +1795,7 @@ mod tests {
         let board = BoardConfig {
             name: "work".to_string(),
             address: ADDRESS.to_string(),
-            reply: ADDRESS.to_string(),
+            reply: Some(ADDRESS.to_string()),
             token: Some([1; 16]),
             protocol: PROTOCOL_VERSION,
         };
@@ -1519,5 +1866,160 @@ mod tests {
             PageAssembler::new(0),
             Err(ClientError::PageOrder { page: 0, pages: 0 })
         ));
+    }
+
+    #[derive(Debug)]
+    struct CardServer {
+        transport: FakeTransport,
+        pages: tokio::sync::Mutex<BTreeMap<[u8; 16], Vec<String>>>,
+    }
+
+    impl CardServer {
+        fn new() -> Self {
+            Self {
+                transport: FakeTransport::new(ADDRESS),
+                pages: tokio::sync::Mutex::new(BTreeMap::new()),
+            }
+        }
+
+        async fn respond(&self, memo: &[u8]) {
+            let Ok(text) = std::str::from_utf8(memo) else {
+                return;
+            };
+            let Ok(envelope) = Envelope::decode(text) else {
+                return;
+            };
+            if let Some(chunks) = self.pages.lock().await.get(&envelope.id).cloned() {
+                self.deliver(envelope.id, 1, &chunks).await;
+                return;
+            }
+            let Ok(Body::Command(command)) = Body::decode(&envelope.body) else {
+                return;
+            };
+            match command {
+                Command::History { .. } => {
+                    let chunks = vec!["a".repeat(340), "b".repeat(340), "c".to_string()];
+                    self.pages.lock().await.insert(envelope.id, chunks.clone());
+                    self.deliver(envelope.id, 1, &chunks).await;
+                }
+                Command::Page { request_id, page } => {
+                    let chunks = self.pages.lock().await.get(&request_id).cloned();
+                    if let Some(chunks) = chunks {
+                        self.deliver(request_id, page, &chunks).await;
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        async fn deliver(&self, id: [u8; 16], page: u8, chunks: &[String]) {
+            let pages = chunks.len() as u8;
+            let body = Body::Response(Response::Ok {
+                data: chunks[page as usize - 1].clone(),
+            })
+            .encode()
+            .unwrap();
+            let envelope = Envelope {
+                kind: Kind::Response,
+                flags: Flags::new(0).with(Flags::LAST_PAGE, page == pages),
+                id,
+                token: [0u8; 16],
+                page,
+                pages,
+                body,
+            };
+            self.transport
+                .push_inbound(InboundMemo {
+                    txid: format!("reply-{page}"),
+                    memo_key: [page; 32],
+                    height: 1,
+                    block_hash: [0u8; 32],
+                    text: envelope.encode().unwrap(),
+                })
+                .await;
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl MemoTransport for CardServer {
+        async fn own_address(&self) -> Result<String, TransportError> {
+            self.transport.own_address().await
+        }
+
+        async fn balance_zat(&self) -> Result<u64, TransportError> {
+            self.transport.balance_zat().await
+        }
+
+        async fn synced_height(&self) -> Result<u32, TransportError> {
+            self.transport.synced_height().await
+        }
+
+        async fn block_hash(&self, height: u32) -> Result<[u8; 32], TransportError> {
+            self.transport.block_hash(height).await
+        }
+
+        async fn sync(&self) -> Result<(), TransportError> {
+            self.transport.sync().await
+        }
+
+        async fn received_since(&self, height: u32) -> Result<Vec<InboundMemo>, TransportError> {
+            self.transport.received_since(height).await
+        }
+
+        async fn send(&self, to: &str, memo: &[u8]) -> Result<TxId, TransportError> {
+            let txid = self.transport.send(to, memo).await?;
+            self.respond(memo).await;
+            Ok(txid)
+        }
+    }
+
+    #[tokio::test]
+    async fn fetches_missing_pages_with_fresh_envelope_ids() {
+        let server = CardServer::new();
+        let board = BoardConfig {
+            name: "work".to_string(),
+            address: ADDRESS.to_string(),
+            reply: Some(ADDRESS.to_string()),
+            token: Some([7; 16]),
+            protocol: PROTOCOL_VERSION,
+        };
+        let response = tokio::time::timeout(
+            Duration::from_secs(2),
+            execute_command(
+                &server,
+                &board,
+                Command::History {
+                    path: "/board".to_string(),
+                    limit: 5,
+                    before: None,
+                },
+            ),
+        )
+        .await
+        .expect("the client fetches every page")
+        .unwrap();
+        let Response::Ok { data } = response else {
+            panic!("expected ok response");
+        };
+        assert_eq!(data, format!("{}{}c", "a".repeat(340), "b".repeat(340)));
+
+        let sent = server.transport.sent().await;
+        assert_eq!(sent.len(), 3);
+        let decode = |memo: &[u8]| Envelope::decode(std::str::from_utf8(memo).unwrap()).unwrap();
+        let request = decode(&sent[0].memo);
+        let first_fetch = decode(&sent[1].memo);
+        let second_fetch = decode(&sent[2].memo);
+        assert_ne!(first_fetch.id, request.id);
+        assert_ne!(second_fetch.id, request.id);
+        assert_ne!(first_fetch.id, second_fetch.id);
+        for (envelope, page) in [(first_fetch, 2u8), (second_fetch, 3u8)] {
+            assert_eq!(
+                Body::decode(&envelope.body).unwrap(),
+                Body::Command(Command::Page {
+                    request_id: request.id,
+                    page,
+                })
+            );
+        }
     }
 }

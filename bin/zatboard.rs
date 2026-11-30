@@ -5,11 +5,13 @@ use zatboard::body::{Body, Command, ErrorCode, Response};
 use zatboard::client::{self, BoardConfig, CliCommand, ClientConfig, ClientError, ClientPaths};
 use zatboard::envelope::Kind;
 use zatboard::identity::validate_display_name;
+use zatboard::transport::TransportError;
 use zatboard::wallet::{parse_shielded_recipient, Wallet};
 use zatboard::zingolib_transport::ZingolibTransport;
 use zingolib::config::{ChainType, DEFAULT_WALLET_NAME};
 
 const ZERO_TOKEN: [u8; 16] = [0u8; 16];
+const FUNDING_HINT: &str = "fund the wallet with testnet TAZ before running commands";
 
 #[tokio::main]
 async fn main() {
@@ -21,7 +23,22 @@ async fn main() {
     }
     if let Err(error) = run(argv).await {
         eprintln!("{error}");
+        if let Some(hint) = funding_hint(&error) {
+            eprintln!("{hint}");
+        }
         std::process::exit(1);
+    }
+}
+
+fn funding_hint(error: &ClientError) -> Option<&'static str> {
+    let ClientError::Transport(TransportError::Send(message)) = error else {
+        return None;
+    };
+    let message = message.to_ascii_lowercase();
+    if message.contains("balance") || message.contains("fund") {
+        Some(FUNDING_HINT)
+    } else {
+        None
     }
 }
 
@@ -38,6 +55,7 @@ async fn run(argv: Vec<String>) -> Result<(), ClientError> {
         } => init(data_dir, indexer, chain).await,
         CliCommand::Status { board } => status(board).await,
         CliCommand::BoardsList => boards_list(),
+        CliCommand::BoardsAdd { name, address } => boards_add(name, address),
         CliCommand::BoardsUse { name } => boards_use(name),
         CliCommand::Join {
             board,
@@ -160,6 +178,7 @@ async fn init(
     client::write_private(&seed_path, &seed)?;
     config.save(&config_path)?;
     println!("address={address}");
+    println!("fund this address with testnet TAZ before running zatboard join");
     println!("seed_file={}", seed_path.display());
     Ok(())
 }
@@ -185,6 +204,9 @@ async fn status(board: Option<String>) -> Result<(), ClientError> {
     let selected = selected_board(&paths, &config, board.as_deref())?;
     println!("reply={reply}");
     println!("shielded_balance_zat={balance}");
+    if balance == 0 {
+        println!("{FUNDING_HINT}");
+    }
     match selected {
         Some(board) => {
             println!("active_board={}", board.name);
@@ -215,6 +237,26 @@ fn boards_list() -> Result<(), ClientError> {
     Ok(())
 }
 
+fn boards_add(name: String, address: String) -> Result<(), ClientError> {
+    let (paths, _config) = load_client()?;
+    client::validate_board_name(&name)?;
+    parse_shielded_recipient(&address).map_err(|error| ClientError::Message(error.to_string()))?;
+    if paths.board_file(&name).exists() {
+        return Err(ClientError::BoardExists(name));
+    }
+    let board = BoardConfig {
+        name: name.clone(),
+        address,
+        reply: None,
+        token: None,
+        protocol: client::PROTOCOL_VERSION,
+    };
+    board.save(&paths.board_file(&name))?;
+    println!("added={name}");
+    println!("address={}", board.address);
+    Ok(())
+}
+
 fn boards_use(name: String) -> Result<(), ClientError> {
     let (paths, mut config) = load_client()?;
     let board = paths.load_board(&name)?;
@@ -234,14 +276,27 @@ async fn join(
     require_wallet(&config)?;
     validate_display_name(&name).map_err(|error| ClientError::Message(error.to_string()))?;
     parse_shielded_recipient(&address).map_err(|error| ClientError::Message(error.to_string()))?;
-    if paths.board_file(&board).exists() {
-        return Err(ClientError::BoardExists(board));
+    match paths.load_board(&board) {
+        Ok(existing) => {
+            if existing.token.is_some() {
+                return Err(ClientError::BoardExists(board));
+            }
+            if existing.address != address {
+                return Err(ClientError::Message(format!(
+                    "board {board} is stored with address {}; use a new --board name",
+                    existing.address
+                )));
+            }
+        }
+        Err(ClientError::UnknownBoard(_)) => {}
+        Err(error) => return Err(error),
     }
     let reply = wallet_reply(&config).await?;
     let transport = open_transport(&config).await?;
     eprintln!("waiting for response (block time 25s, up to 5m)");
     let response = client::exchange(
         &transport,
+        &board,
         &address,
         Kind::Register,
         ZERO_TOKEN,
@@ -259,15 +314,15 @@ async fn join(
             ..
         } => {
             eprintln!("already registered on this board; requesting a new challenge");
-            request_challenge(&transport, &address, &reply).await?
+            request_challenge(&transport, &board, &address, &reply).await?
         }
         other => return Err(unexpected(other)),
     };
-    let token = authenticate(&transport, &address, challenge).await?;
+    let token = authenticate(&transport, &board, &address, challenge).await?;
     let board_config = BoardConfig {
         name: board.clone(),
         address,
-        reply,
+        reply: Some(reply),
         token: Some(token),
         protocol: client::PROTOCOL_VERSION,
     };
@@ -276,7 +331,7 @@ async fn join(
     config.save(&paths.config_file())?;
     println!("joined={board}");
     println!("address={}", board_config.address);
-    println!("reply={}", board_config.reply);
+    println!("reply={}", board_config.reply.as_deref().unwrap_or(""));
     Ok(())
 }
 
@@ -285,16 +340,19 @@ async fn login(board: String) -> Result<(), ClientError> {
     require_wallet(&config)?;
     let board_config = paths.load_board(&board)?;
     let reply = wallet_reply(&config).await?;
-    if reply != board_config.reply {
-        return Err(ClientError::Message(
-            "the board reply address does not match this wallet".to_string(),
-        ));
+    if let Some(stored) = &board_config.reply {
+        if stored != &reply {
+            return Err(ClientError::Message(
+                "the board reply address does not match this wallet".to_string(),
+            ));
+        }
     }
     let transport = open_transport(&config).await?;
     eprintln!("waiting for response (block time 25s, up to 5m)");
-    let challenge = request_challenge(&transport, &board_config.address, &reply).await?;
-    let token = authenticate(&transport, &board_config.address, challenge).await?;
+    let challenge = request_challenge(&transport, &board, &board_config.address, &reply).await?;
+    let token = authenticate(&transport, &board, &board_config.address, challenge).await?;
     let mut updated = board_config;
+    updated.reply = Some(reply);
     updated.token = Some(token);
     updated.save(&paths.board_file(&board))?;
     println!("logged_in={board}");
@@ -303,11 +361,13 @@ async fn login(board: String) -> Result<(), ClientError> {
 
 async fn request_challenge(
     transport: &ZingolibTransport,
+    board: &str,
     address: &str,
     reply: &str,
 ) -> Result<[u8; 16], ClientError> {
     let response = client::exchange(
         transport,
+        board,
         address,
         Kind::AuthRequest,
         ZERO_TOKEN,
@@ -324,11 +384,13 @@ async fn request_challenge(
 
 async fn authenticate(
     transport: &ZingolibTransport,
+    board: &str,
     address: &str,
     challenge: [u8; 16],
 ) -> Result<[u8; 16], ClientError> {
     let response = client::exchange(
         transport,
+        board,
         address,
         Kind::Auth,
         ZERO_TOKEN,
@@ -353,7 +415,7 @@ async fn logout(board: Option<String>) -> Result<(), ClientError> {
     let response = client::execute_command(&transport, &board, Command::Logout).await?;
     board.token = None;
     board.save(&paths.board_file(&board.name))?;
-    print_response(response)
+    print_response(&board.name, response)
 }
 
 async fn run_command(board: Option<String>, command: Command) -> Result<(), ClientError> {
@@ -363,7 +425,7 @@ async fn run_command(board: Option<String>, command: Command) -> Result<(), Clie
     let transport = open_transport(&config).await?;
     eprintln!("waiting for response (block time 25s, up to 5m)");
     let response = client::execute_command(&transport, &board, command).await?;
-    print_response(response)
+    print_response(&board.name, response)
 }
 
 fn load_client() -> Result<(ClientPaths, ClientConfig), ClientError> {
@@ -423,16 +485,23 @@ fn require_board(
     selected_board(paths, config, explicit)?.ok_or(ClientError::NoActiveBoard)
 }
 
-fn print_response(response: Response) -> Result<(), ClientError> {
+fn print_response(board: &str, response: Response) -> Result<(), ClientError> {
     match response {
         Response::Ok { data } => {
             println!("{data}");
             Ok(())
         }
-        Response::Err { code, message } => Err(ClientError::Remote {
-            code: client::error_code_name(code).to_string(),
-            message,
-        }),
+        Response::Err { code, message } => {
+            let message = if code == ErrorCode::Auth {
+                format!("{message}; run zatboard login --board {board}")
+            } else {
+                message
+            };
+            Err(ClientError::Remote {
+                code: client::error_code_name(code).to_string(),
+                message,
+            })
+        }
         Response::Challenge { .. } | Response::Token { .. } => Err(ClientError::Unexpected(
             "received an authentication response to a command".to_string(),
         )),
@@ -457,9 +526,12 @@ fn usage() {
     println!("Usage:");
     println!("  zatboard init [--data-dir DIR] [--indexer URL] [--chain testnet]");
     println!("  zatboard status [--board NAME]");
+    println!("  zatboard boards add --board NAME --address BOARD_UA");
     println!("  zatboard boards list");
     println!("  zatboard boards use NAME");
-    println!("  zatboard join --board NAME --address BOARD_UA --invite CODE --name NAME");
+    println!("  zatboard join [CARD] --name YOUR_NAME [--invite CODE]");
+    println!("  zatboard join --board NAME --address BOARD_UA --invite CODE --name YOUR_NAME");
+    println!("  CARD is a zatboard://join?... board card, positional or after --card");
     println!("  zatboard login --board NAME");
     println!("  zatboard logout [--board NAME]");
     println!("  zatboard ls [--path PATH] [--board NAME]");
