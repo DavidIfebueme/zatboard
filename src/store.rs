@@ -79,9 +79,34 @@ CREATE TABLE IF NOT EXISTS failures (
     count INTEGER NOT NULL,
     locked_until INTEGER NOT NULL
 );
+CREATE TABLE IF NOT EXISTS nodes (
+    id INTEGER PRIMARY KEY,
+    parent_id INTEGER REFERENCES nodes(id) ON DELETE CASCADE,
+    name TEXT NOT NULL,
+    kind TEXT NOT NULL CHECK (kind IN ('file', 'directory')),
+    owner_id INTEGER NOT NULL REFERENCES users(id),
+    content TEXT,
+    visibility TEXT NOT NULL CHECK (visibility IN ('private', 'members_read', 'members_write')),
+    created_at INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL,
+    UNIQUE (parent_id, name)
+);
+CREATE TABLE IF NOT EXISTS acl (
+    node_id INTEGER NOT NULL REFERENCES nodes(id) ON DELETE CASCADE,
+    user_id INTEGER NOT NULL REFERENCES users(id),
+    can_read INTEGER NOT NULL,
+    can_write INTEGER NOT NULL,
+    PRIMARY KEY (node_id, user_id)
+);
 ";
 
 const USER_COLUMNS: &str = "id, reply_ua, display_name, is_admin, status";
+const NODE_COLUMNS: &str =
+    "id, parent_id, name, kind, owner_id, content, visibility, created_at, updated_at";
+
+pub const ROOT_ID: i64 = 1;
+pub const ROOT_NAME: &str = "/";
+pub const BOARD_NAME: &str = "board";
 
 #[derive(Clone)]
 pub struct Store {
@@ -95,6 +120,91 @@ pub struct User {
     pub display_name: String,
     pub is_admin: bool,
     pub status: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NodeKind {
+    File,
+    Directory,
+}
+
+impl NodeKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::File => "file",
+            Self::Directory => "directory",
+        }
+    }
+
+    pub fn parse(value: &str) -> Option<Self> {
+        match value {
+            "file" => Some(Self::File),
+            "directory" => Some(Self::Directory),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Visibility {
+    Private,
+    MembersRead,
+    MembersWrite,
+}
+
+impl Visibility {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Private => "private",
+            Self::MembersRead => "members_read",
+            Self::MembersWrite => "members_write",
+        }
+    }
+
+    pub fn parse(value: &str) -> Option<Self> {
+        match value {
+            "private" => Some(Self::Private),
+            "members_read" => Some(Self::MembersRead),
+            "members_write" => Some(Self::MembersWrite),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Node {
+    pub id: i64,
+    pub parent_id: Option<i64>,
+    pub name: String,
+    pub kind: NodeKind,
+    pub owner_id: i64,
+    pub content: Option<String>,
+    pub visibility: Visibility,
+    pub created_at: i64,
+    pub updated_at: i64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Acl {
+    pub can_read: bool,
+    pub can_write: bool,
+}
+
+impl Acl {
+    pub const NONE: Self = Self {
+        can_read: false,
+        can_write: false,
+    };
+}
+
+pub struct NewNode<'a> {
+    pub parent_id: i64,
+    pub name: &'a str,
+    pub kind: NodeKind,
+    pub owner_id: i64,
+    pub visibility: Visibility,
+    pub content: Option<&'a str>,
+    pub now: i64,
 }
 
 impl Store {
@@ -659,6 +769,197 @@ impl Store {
         Ok(())
     }
 
+    pub fn ensure_root(&self, owner_id: i64, now: i64) -> Result<(), StoreError> {
+        let mut connection = self.lock()?;
+        let transaction = connection
+            .transaction()
+            .map_err(|error| StoreError::Write(error.to_string()))?;
+        transaction
+            .execute(
+                "INSERT INTO nodes
+                     (id, parent_id, name, kind, owner_id, content, visibility, created_at, updated_at)
+                 VALUES (?1, NULL, ?2, 'directory', ?3, NULL, 'members_read', ?4, ?4)
+                 ON CONFLICT(id) DO NOTHING",
+                params![ROOT_ID, ROOT_NAME, owner_id, now],
+            )
+            .map_err(|error| StoreError::Write(error.to_string()))?;
+        transaction
+            .execute(
+                "INSERT INTO nodes
+                     (parent_id, name, kind, owner_id, content, visibility, created_at, updated_at)
+                 SELECT ?1, ?2, 'directory', ?3, NULL, 'members_write', ?4, ?4
+                 WHERE NOT EXISTS (
+                     SELECT 1 FROM nodes WHERE parent_id = ?1 AND name = ?2
+                 )",
+                params![ROOT_ID, BOARD_NAME, owner_id, now],
+            )
+            .map_err(|error| StoreError::Write(error.to_string()))?;
+        transaction
+            .commit()
+            .map_err(|error| StoreError::Write(error.to_string()))
+    }
+
+    pub fn set_admin(&self, user_id: i64, is_admin: bool) -> Result<bool, StoreError> {
+        let connection = self.lock()?;
+        let updated = connection
+            .execute(
+                "UPDATE users SET is_admin = ?2 WHERE id = ?1",
+                params![user_id, if is_admin { 1 } else { 0 }],
+            )
+            .map_err(|error| StoreError::Write(error.to_string()))?;
+        Ok(updated == 1)
+    }
+
+    pub fn node(&self, id: i64) -> Result<Option<Node>, StoreError> {
+        let connection = self.lock()?;
+        let mut statement = connection
+            .prepare(&format!("SELECT {NODE_COLUMNS} FROM nodes WHERE id = ?1"))
+            .map_err(|error| StoreError::Read(error.to_string()))?;
+        statement
+            .query_row([id], node_from_row)
+            .optional()
+            .map_err(|error| StoreError::Read(error.to_string()))
+    }
+
+    pub fn child(&self, parent_id: i64, name: &str) -> Result<Option<Node>, StoreError> {
+        let connection = self.lock()?;
+        let mut statement = connection
+            .prepare(&format!(
+                "SELECT {NODE_COLUMNS} FROM nodes WHERE parent_id = ?1 AND name = ?2"
+            ))
+            .map_err(|error| StoreError::Read(error.to_string()))?;
+        statement
+            .query_row(params![parent_id, name], node_from_row)
+            .optional()
+            .map_err(|error| StoreError::Read(error.to_string()))
+    }
+
+    pub fn children(&self, parent_id: i64) -> Result<Vec<Node>, StoreError> {
+        let connection = self.lock()?;
+        let mut statement = connection
+            .prepare(&format!(
+                "SELECT {NODE_COLUMNS} FROM nodes WHERE parent_id = ?1 ORDER BY name"
+            ))
+            .map_err(|error| StoreError::Read(error.to_string()))?;
+        let rows = statement
+            .query_map([parent_id], node_from_row)
+            .map_err(|error| StoreError::Read(error.to_string()))?;
+        let mut nodes = Vec::new();
+        for row in rows {
+            nodes.push(row.map_err(|error| StoreError::Read(error.to_string()))?);
+        }
+        Ok(nodes)
+    }
+
+    pub fn create_node(&self, node: NewNode<'_>) -> Result<i64, StoreError> {
+        let connection = self.lock()?;
+        connection
+            .execute(
+                "INSERT INTO nodes
+                     (parent_id, name, kind, owner_id, content, visibility, created_at, updated_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?7)",
+                params![
+                    node.parent_id,
+                    node.name,
+                    node.kind.as_str(),
+                    node.owner_id,
+                    node.content,
+                    node.visibility.as_str(),
+                    node.now
+                ],
+            )
+            .map_err(conflict_or_write)?;
+        Ok(connection.last_insert_rowid())
+    }
+
+    pub fn update_content(&self, id: i64, content: &str, now: i64) -> Result<(), StoreError> {
+        let connection = self.lock()?;
+        connection
+            .execute(
+                "UPDATE nodes SET content = ?2, updated_at = ?3 WHERE id = ?1",
+                params![id, content, now],
+            )
+            .map_err(|error| StoreError::Write(error.to_string()))?;
+        Ok(())
+    }
+
+    pub fn update_visibility(
+        &self,
+        id: i64,
+        visibility: Visibility,
+        now: i64,
+    ) -> Result<(), StoreError> {
+        let connection = self.lock()?;
+        connection
+            .execute(
+                "UPDATE nodes SET visibility = ?2, updated_at = ?3 WHERE id = ?1",
+                params![id, visibility.as_str(), now],
+            )
+            .map_err(|error| StoreError::Write(error.to_string()))?;
+        Ok(())
+    }
+
+    pub fn delete_node(&self, id: i64) -> Result<(), StoreError> {
+        let connection = self.lock()?;
+        connection
+            .execute("DELETE FROM nodes WHERE id = ?1", [id])
+            .map_err(|error| StoreError::Write(error.to_string()))?;
+        Ok(())
+    }
+
+    pub fn acl(&self, node_id: i64, user_id: i64) -> Result<Option<Acl>, StoreError> {
+        let connection = self.lock()?;
+        let mut statement = connection
+            .prepare("SELECT can_read, can_write FROM acl WHERE node_id = ?1 AND user_id = ?2")
+            .map_err(|error| StoreError::Read(error.to_string()))?;
+        statement
+            .query_row(params![node_id, user_id], |row| {
+                Ok(Acl {
+                    can_read: row.get::<_, i64>(0)? != 0,
+                    can_write: row.get::<_, i64>(1)? != 0,
+                })
+            })
+            .optional()
+            .map_err(|error| StoreError::Read(error.to_string()))
+    }
+
+    pub fn set_acl(
+        &self,
+        node_id: i64,
+        user_id: i64,
+        can_read: bool,
+        can_write: bool,
+    ) -> Result<(), StoreError> {
+        let connection = self.lock()?;
+        connection
+            .execute(
+                "INSERT INTO acl (node_id, user_id, can_read, can_write)
+                 VALUES (?1, ?2, ?3, ?4)
+                 ON CONFLICT(node_id, user_id) DO UPDATE SET
+                     can_read = excluded.can_read,
+                     can_write = excluded.can_write",
+                params![
+                    node_id,
+                    user_id,
+                    if can_read { 1 } else { 0 },
+                    if can_write { 1 } else { 0 }
+                ],
+            )
+            .map_err(|error| StoreError::Write(error.to_string()))?;
+        Ok(())
+    }
+
+    pub fn delete_acl(&self, node_id: i64, user_id: i64) -> Result<(), StoreError> {
+        let connection = self.lock()?;
+        connection
+            .execute(
+                "DELETE FROM acl WHERE node_id = ?1 AND user_id = ?2",
+                params![node_id, user_id],
+            )
+            .map_err(|error| StoreError::Write(error.to_string()))?;
+        Ok(())
+    }
+
     pub fn audit(
         &self,
         actor_id: Option<i64>,
@@ -684,6 +985,26 @@ fn user_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<User> {
         display_name: row.get(2)?,
         is_admin: row.get::<_, i64>(3)? != 0,
         status: row.get(4)?,
+    })
+}
+
+fn node_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Node> {
+    let kind: String = row.get(3)?;
+    let visibility: String = row.get(6)?;
+    Ok(Node {
+        id: row.get(0)?,
+        parent_id: row.get(1)?,
+        name: row.get(2)?,
+        kind: NodeKind::parse(&kind).ok_or_else(|| {
+            rusqlite::Error::InvalidColumnType(3, kind.clone(), rusqlite::types::Type::Text)
+        })?,
+        owner_id: row.get(4)?,
+        content: row.get(5)?,
+        visibility: Visibility::parse(&visibility).ok_or_else(|| {
+            rusqlite::Error::InvalidColumnType(6, visibility.clone(), rusqlite::types::Type::Text)
+        })?,
+        created_at: row.get(7)?,
+        updated_at: row.get(8)?,
     })
 }
 
@@ -1106,5 +1427,104 @@ mod tests {
             )
             .unwrap();
         assert_eq!(action, "invite.create");
+    }
+
+    #[test]
+    fn ensure_root_is_idempotent_and_sets_visibilities() {
+        let (_dir, _path, store) = open();
+        let admin = store.create_user("u1admin", "admin", true, 10).unwrap();
+        store.ensure_root(admin, 10).unwrap();
+        store.ensure_root(admin, 20).unwrap();
+
+        let root = store.node(ROOT_ID).unwrap().unwrap();
+        assert_eq!(root.parent_id, None);
+        assert_eq!(root.name, ROOT_NAME);
+        assert_eq!(root.kind, NodeKind::Directory);
+        assert_eq!(root.visibility, Visibility::MembersRead);
+        assert_eq!(root.owner_id, admin);
+
+        let nodes = store.children(ROOT_ID).unwrap();
+        assert_eq!(nodes.len(), 1);
+        assert_eq!(nodes[0].name, BOARD_NAME);
+        assert_eq!(nodes[0].kind, NodeKind::Directory);
+        assert_eq!(nodes[0].visibility, Visibility::MembersWrite);
+        assert_eq!(nodes[0].owner_id, admin);
+    }
+
+    #[test]
+    fn deleting_a_node_cascades_its_subtree_and_acl_rows() {
+        let (_dir, path, store) = open();
+        let owner = store.create_user("u1owner", "owner", false, 10).unwrap();
+        let target = store.create_user("u1target", "target", false, 10).unwrap();
+        store.ensure_root(owner, 10).unwrap();
+        let parent = store.child(ROOT_ID, BOARD_NAME).unwrap().unwrap();
+        let child = store
+            .create_node(NewNode {
+                parent_id: parent.id,
+                name: "folder",
+                kind: NodeKind::Directory,
+                owner_id: owner,
+                visibility: Visibility::Private,
+                content: None,
+                now: 20,
+            })
+            .unwrap();
+        let grandchild = store
+            .create_node(NewNode {
+                parent_id: child,
+                name: "note",
+                kind: NodeKind::File,
+                owner_id: owner,
+                visibility: Visibility::Private,
+                content: Some("hidden"),
+                now: 21,
+            })
+            .unwrap();
+        store.set_acl(child, target, true, false).unwrap();
+        store.set_acl(grandchild, target, true, true).unwrap();
+
+        store.delete_node(child).unwrap();
+
+        assert!(store.node(child).unwrap().is_none());
+        assert!(store.node(grandchild).unwrap().is_none());
+        drop(store);
+        let connection = Connection::open(&path).unwrap();
+        let rows: i64 = connection
+            .query_row(
+                "SELECT COUNT(*) FROM acl WHERE node_id IN (?1, ?2)",
+                params![child, grandchild],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(rows, 0);
+    }
+
+    #[test]
+    fn opening_an_existing_store_adds_the_filesystem_tables() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("old.db");
+        {
+            let connection = Connection::open(&path).unwrap();
+            connection
+                .execute_batch(
+                    "CREATE TABLE users (
+                        id INTEGER PRIMARY KEY AUTOINCREMENT,
+                        reply_ua TEXT NOT NULL UNIQUE,
+                        display_name TEXT NOT NULL UNIQUE COLLATE NOCASE,
+                        is_admin INTEGER NOT NULL DEFAULT 0,
+                        status TEXT NOT NULL CHECK (status IN ('pending', 'active')),
+                        created_at INTEGER NOT NULL
+                    );",
+                )
+                .unwrap();
+        }
+        let store = Store::open(&path).unwrap();
+        let admin = store.create_user("u1admin", "admin", true, 10).unwrap();
+        store.ensure_root(admin, 10).unwrap();
+        assert_eq!(
+            store.node(ROOT_ID).unwrap().unwrap().visibility,
+            Visibility::MembersRead
+        );
+        assert!(store.child(ROOT_ID, BOARD_NAME).unwrap().is_some());
     }
 }

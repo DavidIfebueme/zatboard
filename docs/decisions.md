@@ -63,3 +63,7 @@ The wire handler validates the reply address with `wallet::parse_shielded_recipi
 ## D11. Expired and revoked tokens
 
 The handler drops a command whose token does not verify, including expired and revoked tokens. The per-hour `EAUTH` reply is deferred until the client CLI needs it, because mapping an expired token to a user requires a token index that outlives the session. The client shows a timeout and suggests `login`.
+
+## D12. Audit row timing
+
+The filesystem service writes the audit row immediately after the mutation in a separate statement. A crash between the two can lose the audit row or leave a mutation unrecorded. The Phase 4 outbox transaction will wrap the state change and the audit row together, and the audit test moves with it.

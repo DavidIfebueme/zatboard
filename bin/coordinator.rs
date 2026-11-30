@@ -34,6 +34,7 @@ async fn run() -> Result<(), String> {
         "transfer" => transfer(&args[1..]).await,
         "poll" => poll(&args[1..]).await,
         "invite" => invite(&args[1..]),
+        "admin" => admin(&args[1..]),
         "help" | "--help" | "-h" => {
             usage();
             Ok(())
@@ -236,6 +237,31 @@ fn invite_revoke(args: &[String]) -> Result<(), String> {
     Ok(())
 }
 
+fn admin(args: &[String]) -> Result<(), String> {
+    match args.first().map(String::as_str) {
+        Some("init") => admin_init_command(&args[1..]),
+        _ => Err(
+            "usage: zatboard-coordinator admin init --reply UA --name NAME [--config FILE]"
+                .to_string(),
+        ),
+    }
+}
+
+fn admin_init_command(args: &[String]) -> Result<(), String> {
+    let flags = flags(args, &["--reply", "--name", "--config"])?;
+    let reply = flags
+        .get("--reply")
+        .ok_or_else(|| "missing --reply".to_string())?;
+    let name = flags
+        .get("--name")
+        .ok_or_else(|| "missing --name".to_string())?;
+    let store = open_store(&flags)?;
+    let admin_id = zatboard::admin::init_admin(&store, reply, name, now_seconds())
+        .map_err(|error| error.to_string())?;
+    println!("admin_id={admin_id}");
+    Ok(())
+}
+
 fn open_store(flags: &BTreeMap<String, String>) -> Result<Store, String> {
     let config = load_config(flags)?;
     Store::open(&config.data_dir.join("zatboard.db")).map_err(|error| error.to_string())
@@ -346,6 +372,7 @@ fn usage() {
     println!("  zatboard-coordinator poll [--config FILE]");
     println!("  zatboard-coordinator invite create [--ttl-days N] [--config FILE]");
     println!("  zatboard-coordinator invite revoke CODE [--config FILE]");
+    println!("  zatboard-coordinator admin init --reply UA --name NAME [--config FILE]");
 }
 
 #[cfg(test)]
@@ -398,5 +425,42 @@ mod tests {
             "t1Hsc1LR8yKnbbe3twRp88p6vFfC5t7DLbs".to_string(),
         );
         assert!(transfer_args(&flags).is_err());
+    }
+
+    const ADMIN_REPLY: &str =
+        "ztestsapling1qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqfhgwqu";
+
+    #[test]
+    fn admin_init_creates_the_admin_root_and_board_idempotently() {
+        use zatboard::store::{NodeKind, Visibility, BOARD_NAME, ROOT_ID};
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(&dir.path().join("zatboard.db")).unwrap();
+        let first = zatboard::admin::init_admin(&store, ADMIN_REPLY, "admin", 100).unwrap();
+        let second = zatboard::admin::init_admin(&store, ADMIN_REPLY, "admin", 200).unwrap();
+        assert_eq!(first, second);
+
+        let admin = store.user_by_id(first).unwrap().unwrap();
+        assert!(admin.is_admin);
+        assert_eq!(admin.status, "active");
+
+        let root = store.node(ROOT_ID).unwrap().unwrap();
+        assert_eq!(root.kind, NodeKind::Directory);
+        assert_eq!(root.visibility, Visibility::MembersRead);
+        assert_eq!(root.owner_id, first);
+
+        let board = store.child(ROOT_ID, BOARD_NAME).unwrap().unwrap();
+        assert_eq!(board.kind, NodeKind::Directory);
+        assert_eq!(board.visibility, Visibility::MembersWrite);
+        assert_eq!(store.children(ROOT_ID).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn admin_init_promotes_an_existing_user() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(&dir.path().join("zatboard.db")).unwrap();
+        let user = store.create_user(ADMIN_REPLY, "admin", false, 100).unwrap();
+        let admin_id = zatboard::admin::init_admin(&store, ADMIN_REPLY, "admin", 200).unwrap();
+        assert_eq!(admin_id, user);
+        assert!(store.user_by_id(user).unwrap().unwrap().is_admin);
     }
 }
