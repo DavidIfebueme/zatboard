@@ -320,6 +320,7 @@ Exit: a new user funds a testnet wallet, joins two different boards with the sam
 ### Phase 6: operations, docs, release (5 to 7 days)
 
 - Admin CLI: `invite create`, `invite list`, `invite revoke`, `user list`, `user ban`, plus config wiring for network, chain, quotas, fees, logging.
+- Before mainnet, `transfer` prints a recipient, amount, and balance summary and requires `--yes` or an interactive confirmation.
 - `zatboard-coordinator init` board card and `doctor` checks: indexer protocol, sync height, balance, database integrity.
 - Release binaries, a Docker image, and a compose file for the self-hosted indexer profile.
 - Structured logs and a health endpoint.
@@ -389,9 +390,9 @@ Testnet resources for development: the public indexer `https://testnet.zec.rocks
 
 Fees are paid by the sender of each transaction. The user pays for their command memo. The coordinator pays for every reply, challenge, and token message, because those are separate transactions from the coordinator. There is no protocol way to make the recipient pay for a future transaction. A user who wants to prepay replies must attach a payment to the command, which is the v1.1 stamp model.
 
-The coordinator's funded balance is only for fees. Its sends carry zero value plus a memo. Under ZIP 2009 Revision 2 the marginal fee is 1,000 zatoshis per logical action, so a two-action reply costs 2,000 zatoshis (0.00002 ZEC) and a three-action reply costs 3,000. A 1 ZEC balance covers roughly 33,000 to 50,000 replies before refill.
+The coordinator's funded balance is only for fees. Its sends carry zero value plus a memo. zingolib 8.0.0 still prices with the pre-2009 ZIP 317 constants because the pinned librustzcash 0.31.0 has not adopted ZIP 2009 Revision 2: 5,000 zatoshis per logical action, minimum 10,000. A two-action reply costs 10,000 zatoshis (0.0001 ZEC). A 1 ZEC balance covers about 10,000 replies before refill. When zingolib adopts Revision 2, the same reply costs 2,000.
 
-The monthly ceiling is a config value, for example `max_monthly_fee_zat = 10_000_000` (0.1 ZEC). The coordinator records every fee in the outbox, refuses to send once the ceiling is reached, and alerts at 80 percent. It protects against a bug, a compromised token, or a spam wave draining the wallet. It is not a charge to users. Each coordinator sets their own ceiling.
+The monthly ceiling is a config value, for example `max_monthly_fee_zat = 100_000_000` (1 ZEC) for a small board. At 10,000 zatoshis per reply, that covers about 10,000 replies per month. The coordinator records every fee in the outbox, refuses to send once the ceiling is reached, and alerts at 80 percent. It protects against a bug, a compromised token, or a spam wave draining the wallet. It is not a charge to users. Each coordinator sets their own ceiling.
 
 ## 13. Definition of done
 

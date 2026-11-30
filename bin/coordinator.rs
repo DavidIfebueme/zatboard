@@ -4,6 +4,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use zatboard::config::CoordinatorConfig;
 use zatboard::wallet::Wallet;
+use zcash_address::ZcashAddress;
 use zingolib::config::{ChainType, DEFAULT_WALLET_NAME};
 
 #[tokio::main]
@@ -22,6 +23,7 @@ async fn run() -> Result<(), String> {
         "balance" => balance(&args[1..]).await,
         "sync" => sync(&args[1..]).await,
         "seed" => seed(&args[1..]).await,
+        "transfer" => transfer(&args[1..]).await,
         "help" | "--help" | "-h" => {
             usage();
             Ok(())
@@ -131,6 +133,35 @@ async fn seed(args: &[String]) -> Result<(), String> {
     Ok(())
 }
 
+async fn transfer(args: &[String]) -> Result<(), String> {
+    let flags = flags(args, &["--to", "--zats", "--config"])?;
+    let (to, zats) = transfer_args(&flags)?;
+    let (_, mut wallet) = open_wallet(&flags).await?;
+    wallet.sync().await.map_err(|error| error.to_string())?;
+    let txid = wallet
+        .send_shielded(&to, zats)
+        .await
+        .map_err(|error| error.to_string())?;
+    println!("txid={txid}");
+    Ok(())
+}
+
+fn transfer_args(flags: &BTreeMap<String, String>) -> Result<(ZcashAddress, u64), String> {
+    let to = flags
+        .get("--to")
+        .ok_or_else(|| "missing --to".to_string())?;
+    let zats = flags
+        .get("--zats")
+        .ok_or_else(|| "missing --zats".to_string())?
+        .parse::<u64>()
+        .map_err(|_| "invalid --zats".to_string())?;
+    if zats == 0 {
+        return Err("invalid --zats".to_string());
+    }
+    let to = zatboard::wallet::parse_shielded_recipient(to).map_err(|error| error.to_string())?;
+    Ok((to, zats))
+}
+
 async fn open_wallet(
     flags: &BTreeMap<String, String>,
 ) -> Result<(CoordinatorConfig, Wallet), String> {
@@ -196,6 +227,7 @@ fn usage() {
     println!("  zatboard-coordinator balance [--config FILE]");
     println!("  zatboard-coordinator sync [--config FILE]");
     println!("  zatboard-coordinator seed [--config FILE]");
+    println!("  zatboard-coordinator transfer --to ADDRESS --zats N [--config FILE]");
 }
 
 #[cfg(test)]
@@ -226,5 +258,27 @@ mod tests {
             &["--indexer"]
         )
         .is_ok());
+    }
+
+    #[test]
+    fn transfer_requires_shielded_address_and_positive_amount() {
+        let mut flags = BTreeMap::new();
+        assert!(transfer_args(&flags).is_err());
+        flags.insert(
+            "--to".to_string(),
+            "utest10c5kutapazdnf8ztl3pu43nkfsjx89fy3uuff8tsmxm6s86j37pe7uz94z5jhkl49pqe8yz75rlsaygexk6jpaxwx0esjr8wm5ut7d5s".to_string(),
+        );
+        assert!(transfer_args(&flags).is_err());
+        flags.insert("--zats".to_string(), "0".to_string());
+        assert!(transfer_args(&flags).is_err());
+        flags.insert("--zats".to_string(), "nope".to_string());
+        assert!(transfer_args(&flags).is_err());
+        flags.insert("--zats".to_string(), "1000".to_string());
+        assert_eq!(transfer_args(&flags).unwrap().1, 1000);
+        flags.insert(
+            "--to".to_string(),
+            "t1Hsc1LR8yKnbbe3twRp88p6vFfC5t7DLbs".to_string(),
+        );
+        assert!(transfer_args(&flags).is_err());
     }
 }

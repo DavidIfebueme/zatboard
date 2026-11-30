@@ -1,7 +1,10 @@
 use http::Uri;
 use std::num::NonZeroU32;
 use std::path::Path;
+use zcash_address::ZcashAddress;
+use zcash_protocol::value::Zatoshis;
 use zingolib::config::{ChainType, ClientConfig, WalletConfig};
+use zingolib::data::receivers::{transaction_request_from_receivers, Receiver};
 use zingolib::lightclient::LightClient;
 use zingolib::netutils::time::DEFAULT_REQUEST_TIMEOUT;
 use zingolib::netutils::{GrpcIndexer, Indexer};
@@ -125,6 +128,39 @@ impl Wallet {
         Ok(total)
     }
 
+    pub async fn send_shielded(
+        &mut self,
+        to: &ZcashAddress,
+        amount_zat: u64,
+    ) -> Result<String, WalletError> {
+        let amount =
+            Zatoshis::from_u64(amount_zat).map_err(|error| WalletError::Send(error.to_string()))?;
+        let receiver = Receiver {
+            recipient_address: to.clone(),
+            amount,
+            memo: None,
+        };
+        let request = transaction_request_from_receivers(vec![receiver])
+            .map_err(|error| WalletError::Send(format!("{error:?}")))?;
+        let reports = self
+            .client
+            .quick_send_reported(request, AccountId::ZERO, true)
+            .await
+            .map_err(|error| WalletError::Send(error.to_string()))?;
+        let txid = reports
+            .iter()
+            .next()
+            .expect("non-empty report")
+            .txid
+            .to_string();
+        self.client
+            .flush()
+            .await
+            .map_err(|error| WalletError::Send(error.to_string()))?;
+        secure_wallet(&self.client.wallet_path())?;
+        Ok(txid)
+    }
+
     pub async fn seed_phrase(&self) -> Result<String, WalletError> {
         self.client
             .recovery_info()
@@ -138,6 +174,18 @@ fn parse_indexer(indexer: &str) -> Result<Uri, WalletError> {
     indexer
         .parse::<Uri>()
         .map_err(|error| WalletError::Indexer(error.to_string()))
+}
+
+pub fn parse_shielded_recipient(to: &str) -> Result<ZcashAddress, WalletError> {
+    let address = to
+        .parse::<ZcashAddress>()
+        .map_err(|error| WalletError::Recipient(error.to_string()))?;
+    if !address.can_receive_memo() {
+        return Err(WalletError::Recipient(
+            "transparent addresses are not supported".to_string(),
+        ));
+    }
+    Ok(address)
 }
 
 #[cfg(unix)]
@@ -176,8 +224,40 @@ pub enum WalletError {
     NoAddress,
     #[error("wallet has no seed phrase")]
     NoSeed,
+    #[error("invalid recipient: {0}")]
+    Recipient(String),
+    #[error("send failed: {0}")]
+    Send(String),
     #[error("sync failed: {0}")]
     Sync(String),
     #[error("balance failed: {0}")]
     Balance(String),
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn enforces_shielded_recipients() {
+        for (address, accepted) in [
+            ("t1Hsc1LR8yKnbbe3twRp88p6vFfC5t7DLbs", false),
+            ("tex1s2rt77ggv6q989lr49rkgzmh5slsksa9khdgte", false),
+            ("not-an-address", false),
+            (
+                "ztestsapling1qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqfhgwqu",
+                true,
+            ),
+            (
+                "utest10c5kutapazdnf8ztl3pu43nkfsjx89fy3uuff8tsmxm6s86j37pe7uz94z5jhkl49pqe8yz75rlsaygexk6jpaxwx0esjr8wm5ut7d5s",
+                true,
+            ),
+        ] {
+            assert_eq!(
+                parse_shielded_recipient(address).is_ok(),
+                accepted,
+                "{address}"
+            );
+        }
+    }
 }
