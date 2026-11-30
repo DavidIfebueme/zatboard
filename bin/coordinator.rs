@@ -4,6 +4,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use zatboard::config::CoordinatorConfig;
 use zatboard::wallet::Wallet;
+use zcash_address::ZcashAddress;
 use zingolib::config::{ChainType, DEFAULT_WALLET_NAME};
 
 #[tokio::main]
@@ -145,16 +146,19 @@ async fn transfer(args: &[String]) -> Result<(), String> {
     Ok(())
 }
 
-fn transfer_args(flags: &BTreeMap<String, String>) -> Result<(String, u64), String> {
+fn transfer_args(flags: &BTreeMap<String, String>) -> Result<(ZcashAddress, u64), String> {
     let to = flags
         .get("--to")
-        .ok_or_else(|| "missing --to".to_string())?
-        .clone();
+        .ok_or_else(|| "missing --to".to_string())?;
     let zats = flags
         .get("--zats")
         .ok_or_else(|| "missing --zats".to_string())?
         .parse::<u64>()
         .map_err(|_| "invalid --zats".to_string())?;
+    if zats == 0 {
+        return Err("invalid --zats".to_string());
+    }
+    let to = zatboard::wallet::parse_shielded_recipient(to).map_err(|error| error.to_string())?;
     Ok((to, zats))
 }
 
@@ -257,16 +261,24 @@ mod tests {
     }
 
     #[test]
-    fn transfer_requires_address_and_amount() {
+    fn transfer_requires_shielded_address_and_positive_amount() {
         let mut flags = BTreeMap::new();
-        flags.insert("--to".to_string(), "utest1x".to_string());
+        assert!(transfer_args(&flags).is_err());
+        flags.insert(
+            "--to".to_string(),
+            "utest10c5kutapazdnf8ztl3pu43nkfsjx89fy3uuff8tsmxm6s86j37pe7uz94z5jhkl49pqe8yz75rlsaygexk6jpaxwx0esjr8wm5ut7d5s".to_string(),
+        );
+        assert!(transfer_args(&flags).is_err());
+        flags.insert("--zats".to_string(), "0".to_string());
         assert!(transfer_args(&flags).is_err());
         flags.insert("--zats".to_string(), "nope".to_string());
         assert!(transfer_args(&flags).is_err());
         flags.insert("--zats".to_string(), "1000".to_string());
-        assert_eq!(
-            transfer_args(&flags).unwrap(),
-            ("utest1x".to_string(), 1000)
+        assert_eq!(transfer_args(&flags).unwrap().1, 1000);
+        flags.insert(
+            "--to".to_string(),
+            "t1Hsc1LR8yKnbbe3twRp88p6vFfC5t7DLbs".to_string(),
         );
+        assert!(transfer_args(&flags).is_err());
     }
 }

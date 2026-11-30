@@ -48,4 +48,4 @@ Act after a configurable finality depth, default 10 on testnet and 6 on mainnet.
 
 ## D9. Addresses
 
-Only Ironwood unified addresses with a shielded receiver. Reject transparent addresses, TEX addresses, and UAs with no shielded receiver.
+Board reply addresses must be unified addresses with a shielded receiver. Admin transfers accept any address that can receive a memo, which excludes transparent and TEX addresses. Both reject a UA with no shielded receiver.
