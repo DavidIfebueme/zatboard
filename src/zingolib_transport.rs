@@ -49,9 +49,19 @@ impl ZingolibTransport {
             .await
             .map_err(|error| TransportError::Indexer(error.to_string()))?;
         zingolib::ensure_default_crypto_provider();
-        let indexer = GrpcIndexer::new(uri)
+        let mut indexer = GrpcIndexer::new(uri)
             .await
             .map_err(|error| TransportError::Indexer(error.to_string()))?;
+        let info = indexer
+            .get_lightd_info(DEFAULT_REQUEST_TIMEOUT)
+            .await
+            .map_err(|error| TransportError::Indexer(error.to_string()))?;
+        if !protocol_supported(&info.lightwallet_protocol_version) {
+            return Err(TransportError::Indexer(format!(
+                "indexer reports lightwallet protocol \"{}\", 0.5.0 or later is required",
+                info.lightwallet_protocol_version
+            )));
+        }
         Ok(Self {
             client: Mutex::new(client),
             chain: Mutex::new(ChainView {
@@ -67,6 +77,14 @@ fn parse_indexer(indexer: &str) -> Result<Uri, TransportError> {
     indexer
         .parse::<Uri>()
         .map_err(|error| TransportError::Indexer(error.to_string()))
+}
+
+pub fn protocol_supported(version: &str) -> bool {
+    let version = version.strip_prefix('v').unwrap_or(version);
+    let mut parts = version.split('.');
+    let major = parts.next().and_then(|part| part.parse::<u32>().ok());
+    let minor = parts.next().and_then(|part| part.parse::<u32>().ok());
+    matches!((major, minor), (Some(major), Some(minor)) if major > 0 || minor >= 5)
 }
 
 #[async_trait]
@@ -217,5 +235,25 @@ impl MemoTransport for ZingolibTransport {
         secure_wallet(&client.wallet_path())
             .map_err(|error| TransportError::Send(error.to_string()))?;
         Ok(txid)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn gates_the_indexer_protocol_version() {
+        for (version, supported) in [
+            ("v0.5.0", true),
+            ("v0.6.2", true),
+            ("0.5.0", true),
+            ("v0.4.9", false),
+            ("v1.0.0", true),
+            ("garbage", false),
+            ("", false),
+        ] {
+            assert_eq!(protocol_supported(version), supported, "{version}");
+        }
     }
 }

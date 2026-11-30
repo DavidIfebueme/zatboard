@@ -8,6 +8,7 @@
 - Pin the Rust toolchain, commit the lockfile, and add CI.
 - Add the zingolib wallet bootstrap and the coordinator init, address, balance, sync, seed, and transfer commands.
 - Add the zingolib transport adapter and the block-hash cursor check. Each transport send now carries one memo.
+- Add the persistent ingest cursor, inbound dedupe, the indexer protocol gate, and the coordinator poll command.
 
 ## 0.1.0 - 2026-02-17
 

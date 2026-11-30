@@ -26,6 +26,7 @@ path = "src/lib.rs"
 async-trait = "0.1"
 base64 = "0.22"
 http = "1"
+rusqlite = { version = "0.29", features = ["bundled"] }
 lightwallet-protocol = "0.4"
 sha2 = "0.10"
 thiserror = "2"
