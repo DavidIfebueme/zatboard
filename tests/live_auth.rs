@@ -120,6 +120,37 @@ async fn wait_for_response(
     }
 }
 
+struct Board<'a> {
+    coordinator: &'a dyn MemoTransport,
+    handler: &'a Handler,
+    store: &'a Store,
+    address: &'a str,
+}
+
+async fn send_command(
+    client: &dyn MemoTransport,
+    board: &Board<'_>,
+    token: [u8; 16],
+    command: Command,
+    label: &str,
+) -> Response {
+    let id = next_id();
+    let envelope = request(Kind::Command, id, token, Body::Command(command));
+    client
+        .send(board.address, envelope.as_bytes())
+        .await
+        .expect("client failed to send the command envelope");
+    wait_for_response(
+        client,
+        board.coordinator,
+        board.handler,
+        board.store,
+        id,
+        label,
+    )
+    .await
+}
+
 #[tokio::test(flavor = "multi_thread")]
 #[ignore]
 async fn registers_authenticates_and_reports_whoami() {
@@ -274,4 +305,93 @@ async fn registers_authenticates_and_reports_whoami() {
         .expect("failed to look up the live user")
         .expect("the live user was not stored");
     assert_eq!(data, format!("id={} name=liveuser", user.id));
+
+    let admin_id = match store
+        .user_by_reply("u1admin")
+        .expect("failed to look up the admin user")
+    {
+        Some(admin) => admin.id,
+        None => store
+            .create_user("u1admin", "admin", true, now_seconds())
+            .expect("failed to create the admin user"),
+    };
+    store
+        .set_admin(admin_id, true)
+        .expect("failed to promote the admin user");
+    store
+        .ensure_root(admin_id, now_seconds())
+        .expect("failed to create the root and board");
+
+    let board = Board {
+        coordinator: coordinator.as_ref(),
+        handler: &handler,
+        store: &store,
+        address: &coordinator_address,
+    };
+
+    let nonce = format!("{:02x}{:02x}", whoami_id[0], whoami_id[1]);
+    let directory = format!("/board/live-{nonce}");
+    let note = format!("{directory}/note");
+
+    match send_command(
+        client.as_ref(),
+        &board,
+        token,
+        Command::Mkdir {
+            path: directory.clone(),
+        },
+        "the mkdir response",
+    )
+    .await
+    {
+        Response::Ok { .. } => {}
+        other => panic!("expected the mkdir to succeed, got {other:?}"),
+    }
+
+    match send_command(
+        client.as_ref(),
+        &board,
+        token,
+        Command::Write {
+            path: note.clone(),
+            data: "hello".to_string(),
+            force: false,
+        },
+        "the write response",
+    )
+    .await
+    {
+        Response::Ok { .. } => {}
+        other => panic!("expected the write to succeed, got {other:?}"),
+    }
+
+    let listing = match send_command(
+        client.as_ref(),
+        &board,
+        token,
+        Command::Ls {
+            path: directory.clone(),
+        },
+        "the ls response",
+    )
+    .await
+    {
+        Response::Ok { data } => data,
+        other => panic!("expected the ls to succeed, got {other:?}"),
+    };
+    assert!(listing.contains("note"), "{listing}");
+
+    let content = match send_command(
+        client.as_ref(),
+        &board,
+        token,
+        Command::Cat { path: note.clone() },
+        "the cat response",
+    )
+    .await
+    {
+        Response::Ok { data } => data,
+        other => panic!("expected the cat to succeed, got {other:?}"),
+    };
+    assert_eq!(content, "hello");
 }

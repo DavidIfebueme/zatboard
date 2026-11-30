@@ -1,7 +1,8 @@
 use std::sync::Arc;
 
 use crate::body::{Body, BodyError, Command, ErrorCode, Response};
-use crate::envelope::{Envelope, EnvelopeError, Flags, Kind};
+use crate::envelope::{Envelope, EnvelopeError, Flags, Kind, MAX_BODY_BYTES};
+use crate::fs::{Fs, FsError};
 use crate::identity::{Identity, IdentityError};
 use crate::store::{Store, StoreError};
 use crate::transport::{InboundMemo, MemoTransport, TransportError};
@@ -23,6 +24,7 @@ pub struct HandlerConfig {
 pub struct Handler {
     identity: Identity,
     store: Store,
+    fs: Fs,
     transport: Arc<dyn MemoTransport>,
     config: HandlerConfig,
 }
@@ -36,6 +38,7 @@ impl Handler {
     ) -> Self {
         Self {
             identity,
+            fs: Fs::new(store.clone()),
             store,
             transport,
             config,
@@ -255,11 +258,29 @@ impl Handler {
                     data: "logged out".to_string(),
                 }
             }
-            _ => Response::Err {
-                code: ErrorCode::Invalid,
-                message: "not implemented".to_string(),
-            },
+            Command::Ls { path } => fs_response(self.fs.ls(&user, &path)),
+            Command::Cat { path } => fs_response(self.fs.cat(&user, &path)),
+            Command::Mkdir { path } => fs_response(self.fs.mkdir(&user, &path, now)),
+            Command::Write { path, data, force } => {
+                fs_response(self.fs.write(&user, &path, &data, force, now))
+            }
+            Command::Rm { path } => fs_response(self.fs.rm(&user, &path, now)),
+            Command::Chmod { path, mode } => fs_response(self.fs.chmod(&user, &path, mode, now)),
+            Command::Grant {
+                path,
+                user_id,
+                perm,
+            } => fs_response(self.fs.grant(&user, &path, user_id, perm, now)),
+            Command::Revoke {
+                path,
+                user_id,
+                perm,
+            } => fs_response(self.fs.revoke(&user, &path, user_id, perm, now)),
+            Command::Chat { .. } | Command::History { .. } | Command::Page { .. } => {
+                error(ErrorCode::Invalid, "not implemented")
+            }
         };
+        let response = fit_response(response);
         let text = self.response_text(envelope.id, response)?;
         self.store
             .cache_response(user.id, envelope.id, &text, now)?;
@@ -318,6 +339,38 @@ impl Handler {
             },
         )
         .await
+    }
+}
+
+fn fit_response(response: Response) -> Response {
+    if let Response::Ok { .. } = &response {
+        let oversized = match Body::Response(response.clone()).encode() {
+            Ok(body) => body.len() > MAX_BODY_BYTES,
+            Err(_) => true,
+        };
+        if oversized {
+            return error(ErrorCode::Invalid, "response too large");
+        }
+    }
+    response
+}
+
+fn fs_response(result: Result<String, FsError>) -> Response {
+    match result {
+        Ok(data) => Response::Ok { data },
+        Err(FsError::NotFound) => error(ErrorCode::NotFound, "not found"),
+        Err(FsError::Denied) => error(ErrorCode::Acl, "permission denied"),
+        Err(FsError::Exists) => error(ErrorCode::Invalid, "file exists"),
+        Err(FsError::Invalid(reason)) => error(ErrorCode::Invalid, &reason),
+        Err(FsError::TooLarge) => error(ErrorCode::Invalid, "too large"),
+        Err(FsError::Store(_)) => error(ErrorCode::Internal, "internal error"),
+    }
+}
+
+fn error(code: ErrorCode, message: &str) -> Response {
+    Response::Err {
+        code,
+        message: message.to_string(),
     }
 }
 
@@ -465,6 +518,219 @@ mod tests {
             .unwrap();
         let user = fixture.identity.verify_token(session.token, 1_002).unwrap();
         (user, session.token)
+    }
+
+    fn board(fixture: &Fixture) {
+        let admin = fixture
+            .store
+            .create_user("u1admin", "admin", true, 1_000)
+            .unwrap();
+        fixture.store.ensure_root(admin, 1_000).unwrap();
+    }
+
+    async fn run(fixture: &Fixture, token: [u8; 16], id: [u8; 16], command: Command) -> Response {
+        fixture
+            .handler
+            .handle(
+                &memo(Kind::Command, id, token, Body::Command(command)),
+                2_000,
+            )
+            .await
+            .unwrap();
+        let sent = fixture.sent().await;
+        response(&text(sent.last().expect("a command response was sent")))
+    }
+
+    #[tokio::test]
+    async fn filesystem_commands_reach_the_board() {
+        let fixture = Fixture::new(config());
+        board(&fixture);
+        let (_, token) = session(&fixture, ALICE, "alice");
+        assert_eq!(
+            run(
+                &fixture,
+                token,
+                [40; 16],
+                Command::Mkdir {
+                    path: "/board/live".to_string(),
+                },
+            )
+            .await,
+            Response::Ok {
+                data: "created".to_string(),
+            }
+        );
+        assert_eq!(
+            run(
+                &fixture,
+                token,
+                [41; 16],
+                Command::Write {
+                    path: "/board/live/note".to_string(),
+                    data: "hello".to_string(),
+                    force: false,
+                },
+            )
+            .await,
+            Response::Ok {
+                data: "written".to_string(),
+            }
+        );
+        let listing = run(
+            &fixture,
+            token,
+            [42; 16],
+            Command::Ls {
+                path: "/board/live".to_string(),
+            },
+        )
+        .await;
+        assert_eq!(
+            listing,
+            Response::Ok {
+                data: "note".to_string(),
+            }
+        );
+        assert_eq!(
+            run(
+                &fixture,
+                token,
+                [43; 16],
+                Command::Cat {
+                    path: "/board/live/note".to_string(),
+                },
+            )
+            .await,
+            Response::Ok {
+                data: "hello".to_string(),
+            }
+        );
+    }
+
+    #[tokio::test]
+    async fn a_private_path_is_not_found_to_another_member() {
+        let fixture = Fixture::new(config());
+        board(&fixture);
+        let (_, alice) = session(&fixture, ALICE, "alice");
+        let (_, bob) = session(&fixture, BOB, "bob");
+        run(
+            &fixture,
+            alice,
+            [44; 16],
+            Command::Mkdir {
+                path: "/board/secret".to_string(),
+            },
+        )
+        .await;
+        assert_eq!(
+            run(
+                &fixture,
+                bob,
+                [45; 16],
+                Command::Ls {
+                    path: "/board/secret".to_string(),
+                },
+            )
+            .await,
+            Response::Err {
+                code: ErrorCode::NotFound,
+                message: "not found".to_string(),
+            }
+        );
+    }
+
+    #[tokio::test]
+    async fn a_silent_overwrite_is_invalid() {
+        let fixture = Fixture::new(config());
+        board(&fixture);
+        let (_, token) = session(&fixture, ALICE, "alice");
+        run(
+            &fixture,
+            token,
+            [46; 16],
+            Command::Write {
+                path: "/board/note".to_string(),
+                data: "one".to_string(),
+                force: false,
+            },
+        )
+        .await;
+        assert_eq!(
+            run(
+                &fixture,
+                token,
+                [47; 16],
+                Command::Write {
+                    path: "/board/note".to_string(),
+                    data: "two".to_string(),
+                    force: false,
+                },
+            )
+            .await,
+            Response::Err {
+                code: ErrorCode::Invalid,
+                message: "file exists".to_string(),
+            }
+        );
+    }
+
+    #[tokio::test]
+    async fn phase_four_commands_are_not_implemented() {
+        let fixture = Fixture::new(config());
+        board(&fixture);
+        let (_, token) = session(&fixture, ALICE, "alice");
+        assert_eq!(
+            run(
+                &fixture,
+                token,
+                [48; 16],
+                Command::Chat {
+                    path: "/board".to_string(),
+                    text: "hi".to_string(),
+                },
+            )
+            .await,
+            Response::Err {
+                code: ErrorCode::Invalid,
+                message: "not implemented".to_string(),
+            }
+        );
+    }
+
+    #[tokio::test]
+    async fn an_oversized_listing_is_refused() {
+        let fixture = Fixture::new(config());
+        board(&fixture);
+        let (_, token) = session(&fixture, ALICE, "alice");
+        for index in 0..12u8 {
+            run(
+                &fixture,
+                token,
+                [60 + index; 16],
+                Command::Write {
+                    path: format!("/board/{}{:02}", "a".repeat(30), index),
+                    data: String::new(),
+                    force: false,
+                },
+            )
+            .await;
+        }
+        let listing = run(
+            &fixture,
+            token,
+            [80; 16],
+            Command::Ls {
+                path: "/board".to_string(),
+            },
+        )
+        .await;
+        assert_eq!(
+            listing,
+            Response::Err {
+                code: ErrorCode::Invalid,
+                message: "response too large".to_string(),
+            }
+        );
     }
 
     #[tokio::test]

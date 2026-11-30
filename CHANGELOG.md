@@ -11,6 +11,8 @@
 - Add the persistent ingest cursor, inbound dedupe, the indexer protocol gate, and the coordinator poll command.
 - Add the wire handler, invite admin commands, rate limits, request response cache, and the live register/auth/whoami test.
 - Sync before every transport send so transactions are not built against a stale chain tip.
+- Add filesystem nodes, ancestor ACLs, admin bootstrap, and the ls, cat, mkdir, write, rm, chmod, grant, and revoke dispatch.
+- Extend the live auth test with mkdir, write, ls, and cat.
 
 ## 0.1.0 - 2026-02-17
 

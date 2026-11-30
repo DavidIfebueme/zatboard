@@ -6,7 +6,9 @@ use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 use zatboard::config::CoordinatorConfig;
 use zatboard::handler::{Handler, HandlerConfig};
-use zatboard::identity::{hash_invite, normalize_invite, Identity, INVITE_TTL_DAYS};
+use zatboard::identity::{
+    hash_invite, normalize_invite, validate_display_name, Identity, INVITE_TTL_DAYS,
+};
 use zatboard::ingest::{Ingest, IngestConfig};
 use zatboard::store::Store;
 use zatboard::transport::MemoTransport;
@@ -34,6 +36,7 @@ async fn run() -> Result<(), String> {
         "transfer" => transfer(&args[1..]).await,
         "poll" => poll(&args[1..]).await,
         "invite" => invite(&args[1..]),
+        "admin" => admin(&args[1..]),
         "help" | "--help" | "-h" => {
             usage();
             Ok(())
@@ -236,6 +239,56 @@ fn invite_revoke(args: &[String]) -> Result<(), String> {
     Ok(())
 }
 
+fn admin(args: &[String]) -> Result<(), String> {
+    match args.first().map(String::as_str) {
+        Some("init") => admin_init_command(&args[1..]),
+        _ => Err(
+            "usage: zatboard-coordinator admin init --reply UA --name NAME [--config FILE]"
+                .to_string(),
+        ),
+    }
+}
+
+fn admin_init_command(args: &[String]) -> Result<(), String> {
+    let flags = flags(args, &["--reply", "--name", "--config"])?;
+    let reply = flags
+        .get("--reply")
+        .ok_or_else(|| "missing --reply".to_string())?;
+    let name = flags
+        .get("--name")
+        .ok_or_else(|| "missing --name".to_string())?;
+    let store = open_store(&flags)?;
+    let admin_id = admin_init(&store, reply, name, now_seconds())?;
+    println!("admin_id={admin_id}");
+    Ok(())
+}
+
+fn admin_init(store: &Store, reply: &str, name: &str, now: i64) -> Result<i64, String> {
+    if reply.trim().is_empty() {
+        return Err("invalid --reply".to_string());
+    }
+    validate_display_name(name).map_err(|error| error.to_string())?;
+    let user_id = match store
+        .user_by_reply(reply)
+        .map_err(|error| error.to_string())?
+    {
+        Some(user) => user.id,
+        None => store
+            .create_user(reply, name, true, now)
+            .map_err(|error| error.to_string())?,
+    };
+    if !store
+        .set_admin(user_id, true)
+        .map_err(|error| error.to_string())?
+    {
+        return Err("admin user not found".to_string());
+    }
+    store
+        .ensure_root(user_id, now)
+        .map_err(|error| error.to_string())?;
+    Ok(user_id)
+}
+
 fn open_store(flags: &BTreeMap<String, String>) -> Result<Store, String> {
     let config = load_config(flags)?;
     Store::open(&config.data_dir.join("zatboard.db")).map_err(|error| error.to_string())
@@ -346,6 +399,7 @@ fn usage() {
     println!("  zatboard-coordinator poll [--config FILE]");
     println!("  zatboard-coordinator invite create [--ttl-days N] [--config FILE]");
     println!("  zatboard-coordinator invite revoke CODE [--config FILE]");
+    println!("  zatboard-coordinator admin init --reply UA --name NAME [--config FILE]");
 }
 
 #[cfg(test)]
@@ -398,5 +452,39 @@ mod tests {
             "t1Hsc1LR8yKnbbe3twRp88p6vFfC5t7DLbs".to_string(),
         );
         assert!(transfer_args(&flags).is_err());
+    }
+
+    #[test]
+    fn admin_init_creates_the_admin_root_and_board_idempotently() {
+        use zatboard::store::{NodeKind, Visibility, BOARD_NAME, ROOT_ID};
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(&dir.path().join("zatboard.db")).unwrap();
+        let first = admin_init(&store, "u1admin", "admin", 100).unwrap();
+        let second = admin_init(&store, "u1admin", "admin", 200).unwrap();
+        assert_eq!(first, second);
+
+        let admin = store.user_by_id(first).unwrap().unwrap();
+        assert!(admin.is_admin);
+        assert_eq!(admin.status, "active");
+
+        let root = store.node(ROOT_ID).unwrap().unwrap();
+        assert_eq!(root.kind, NodeKind::Directory);
+        assert_eq!(root.visibility, Visibility::MembersRead);
+        assert_eq!(root.owner_id, first);
+
+        let board = store.child(ROOT_ID, BOARD_NAME).unwrap().unwrap();
+        assert_eq!(board.kind, NodeKind::Directory);
+        assert_eq!(board.visibility, Visibility::MembersWrite);
+        assert_eq!(store.children(ROOT_ID).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn admin_init_promotes_an_existing_user() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(&dir.path().join("zatboard.db")).unwrap();
+        let user = store.create_user("u1admin", "admin", false, 100).unwrap();
+        let admin_id = admin_init(&store, "u1admin", "admin", 200).unwrap();
+        assert_eq!(admin_id, user);
+        assert!(store.user_by_id(user).unwrap().unwrap().is_admin);
     }
 }
