@@ -2952,6 +2952,8 @@ dependencies = [
  "tempfile",
  "thiserror",
  "tokio",
+ "zcash_address",
+ "zcash_protocol",
  "zingolib",
  "zip32",
 ]
