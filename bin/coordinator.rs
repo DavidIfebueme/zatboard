@@ -80,7 +80,8 @@ async fn init(args: &[String]) -> Result<(), String> {
         data_dir: data_dir.clone(),
         indexer,
         chain,
-        ..CoordinatorConfig::default()
+        finality_depth: CoordinatorConfig::default_finality_depth(chain),
+        rescan_depth: CoordinatorConfig::default_rescan_depth(chain),
     }
     .save(&config_path)
     .map_err(|error| error.to_string())?;
@@ -155,11 +156,15 @@ async fn poll(args: &[String]) -> Result<(), String> {
             rescan_depth: config.rescan_depth,
         },
     );
-    for memo in ingest.poll().await.map_err(|error| error.to_string())? {
+    let memos = ingest.poll().await.map_err(|error| error.to_string())?;
+    for memo in memos {
         println!(
             "txid={} height={} memo={}",
             memo.txid, memo.height, memo.text
         );
+        ingest
+            .mark_processed(&memo)
+            .map_err(|error| error.to_string())?;
     }
     Ok(())
 }

@@ -88,13 +88,36 @@ impl CoordinatorConfig {
         fs::write(path, text).map_err(ConfigError::Write)?;
         secure(path)
     }
+
+    pub fn default_finality_depth(chain: ChainType) -> u32 {
+        match chain {
+            ChainType::Mainnet => 6,
+            _ => 10,
+        }
+    }
+
+    pub fn default_rescan_depth(chain: ChainType) -> u32 {
+        match chain {
+            ChainType::Mainnet => 6,
+            _ => 20,
+        }
+    }
 }
 
 fn parse_depth(key: &str, value: &str) -> Result<u32, ConfigError> {
-    value.parse().map_err(|_| ConfigError::InvalidValue {
-        key: key.to_string(),
-        value: value.to_string(),
-    })
+    let parsed = value
+        .parse::<u32>()
+        .map_err(|_| ConfigError::InvalidValue {
+            key: key.to_string(),
+            value: value.to_string(),
+        })?;
+    if parsed == 0 {
+        return Err(ConfigError::InvalidValue {
+            key: key.to_string(),
+            value: value.to_string(),
+        });
+    }
+    Ok(parsed)
 }
 
 #[cfg(unix)]
@@ -206,5 +229,33 @@ mod tests {
             CoordinatorConfig::parse("finality_depth=ten\n"),
             Err(ConfigError::InvalidValue { .. })
         ));
+        assert!(matches!(
+            CoordinatorConfig::parse("finality_depth=0\n"),
+            Err(ConfigError::InvalidValue { .. })
+        ));
+        assert!(matches!(
+            CoordinatorConfig::parse("rescan_depth=0\n"),
+            Err(ConfigError::InvalidValue { .. })
+        ));
+    }
+
+    #[test]
+    fn uses_chain_specific_depth_defaults() {
+        assert_eq!(
+            CoordinatorConfig::default_finality_depth(ChainType::Testnet),
+            10
+        );
+        assert_eq!(
+            CoordinatorConfig::default_rescan_depth(ChainType::Testnet),
+            20
+        );
+        assert_eq!(
+            CoordinatorConfig::default_finality_depth(ChainType::Mainnet),
+            6
+        );
+        assert_eq!(
+            CoordinatorConfig::default_rescan_depth(ChainType::Mainnet),
+            6
+        );
     }
 }

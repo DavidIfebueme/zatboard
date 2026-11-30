@@ -53,11 +53,8 @@ impl Ingest {
                 .then_with(|| left.txid.cmp(&right.txid))
         });
 
-        let mut fresh = Vec::new();
         for memo in &memos {
-            if self.store.record_inbound(memo)? {
-                fresh.push(memo.clone());
-            }
+            self.store.claim_inbound(memo)?;
         }
 
         if final_height > 0 && final_height >= start {
@@ -68,7 +65,11 @@ impl Ingest {
             })?;
         }
 
-        Ok(fresh)
+        Ok(self.store.pending()?)
+    }
+
+    pub fn mark_processed(&self, memo: &InboundMemo) -> Result<(), IngestError> {
+        self.store.mark_processed(memo).map_err(IngestError::from)
     }
 }
 
@@ -123,6 +124,9 @@ mod tests {
 
         let first = ingest.poll().await.unwrap();
         assert_eq!(txids(&first), ["tx-5", "tx-6"]);
+        for memo in &first {
+            ingest.mark_processed(memo).unwrap();
+        }
 
         transport.set_tip(11).await;
         let second = ingest.poll().await.unwrap();
@@ -148,7 +152,11 @@ mod tests {
                 Store::open(&path).unwrap(),
                 config,
             );
-            assert_eq!(txids(&ingest.poll().await.unwrap()), ["tx-dup"]);
+            let first = ingest.poll().await.unwrap();
+            assert_eq!(txids(&first), ["tx-dup"]);
+            for memo in &first {
+                ingest.mark_processed(memo).unwrap();
+            }
             assert!(ingest.poll().await.unwrap().is_empty());
         }
 
@@ -194,6 +202,66 @@ mod tests {
             Some(Cursor {
                 height: 30,
                 block_hash: [30; 32],
+            })
+        );
+    }
+
+    #[tokio::test]
+    async fn redelivers_an_unmarked_memo_until_it_is_processed() {
+        let dir = tempdir().unwrap();
+        let transport = FakeTransport::new("u1retry");
+        transport.set_tip(5).await;
+        transport.set_block_hash(5, [5; 32]).await;
+        transport.push_inbound(memo("tx-retry", 5)).await;
+        let store = Store::open(&dir.path().join("zatboard.db")).unwrap();
+        let mut ingest = Ingest::new(
+            Arc::new(transport.clone()),
+            store,
+            IngestConfig {
+                finality_depth: 1,
+                rescan_depth: 2,
+            },
+        );
+
+        let first = ingest.poll().await.unwrap();
+        assert_eq!(txids(&first), ["tx-retry"]);
+        let second = ingest.poll().await.unwrap();
+        assert_eq!(txids(&second), ["tx-retry"]);
+        ingest.mark_processed(&second[0]).unwrap();
+        assert!(ingest.poll().await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn does_not_move_the_cursor_backward_when_the_tip_drops() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("zatboard.db");
+        let transport = FakeTransport::new("u1back");
+        transport.set_tip(15).await;
+        transport.set_block_hash(20, [20; 32]).await;
+        let store = Store::open(&path).unwrap();
+        store
+            .set_cursor(Cursor {
+                height: 20,
+                block_hash: [20; 32],
+            })
+            .unwrap();
+        let mut ingest = Ingest::new(
+            Arc::new(transport.clone()),
+            store,
+            IngestConfig {
+                finality_depth: 1,
+                rescan_depth: 2,
+            },
+        );
+
+        assert!(ingest.poll().await.unwrap().is_empty());
+        drop(ingest);
+        let reopened = Store::open(&path).unwrap();
+        assert_eq!(
+            reopened.cursor().unwrap(),
+            Some(Cursor {
+                height: 20,
+                block_hash: [20; 32],
             })
         );
     }
