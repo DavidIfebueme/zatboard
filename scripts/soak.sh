@@ -63,9 +63,6 @@ validate_board() {
 validate_nonnegative_int() {
     local label=$1 value=$2
     [[ $value =~ ^[0-9]+$ ]] || die "$label must be a non-negative integer, got: $value"
-    if (( 10#$value < 0 )); then
-        die "$label must not be negative"
-    fi
 }
 
 hours_to_seconds() {
@@ -170,10 +167,10 @@ client_step() {
 
 coordinator_loop() {
     local rc out
-    trap 'if [[ -n ${POLL_PID:-} ]]; then kill "$POLL_PID" 2>/dev/null || true; fi; if [[ -n ${SLEEP_PID:-} ]]; then kill "$SLEEP_PID" 2>/dev/null || true; fi; exit 0' TERM INT
+    trap 'if [[ -n ${POLL_PID:-} ]]; then kill "$POLL_PID" 2>/dev/null || true; wait "$POLL_PID" 2>/dev/null || true; fi; if [[ -n ${SLEEP_PID:-} ]]; then kill "$SLEEP_PID" 2>/dev/null || true; wait "$SLEEP_PID" 2>/dev/null || true; fi; exit 0' TERM INT
     while :; do
         : >"$POLL_OUT"
-        "$COORD_BIN" poll --config "$COORD_CONFIG" >>"$POLL_OUT" 2>&1 &
+        "${TIMEOUT_CMD[@]}" "$COORD_BIN" poll --config "$COORD_CONFIG" >>"$POLL_OUT" 2>&1 &
         POLL_PID=$!
         if wait "$POLL_PID"; then
             rc=0
@@ -185,8 +182,9 @@ coordinator_loop() {
         cat "$POLL_OUT" >>"$RAW_LOG"
         if (( rc == 0 )); then
             log poll ok "exit=0" "-"
-        elif [[ $out == *outbox* ]]; then
-            log poll retry "exit=$rc" "-"
+        elif [[ $out == *"outbox retry pending"* || $out == *"outbox has "*" queued pages"* ]]; then
+            out=${out:0:160}
+            log poll retry "exit=$rc output=$out" "-"
         else
             out=${out:0:160}
             log poll fail "exit=$rc output=$out" "-"
@@ -408,6 +406,7 @@ if command -v timeout >/dev/null 2>&1; then
     TIMEOUT_CMD=(timeout "$SOAK_COMMAND_TIMEOUT")
 else
     TIMEOUT_CMD=()
+    printf 'soak: timeout not found; commands run without a limit\n' >&2
 fi
 
 if [[ $MODE == dry-run ]]; then
