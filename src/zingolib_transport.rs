@@ -142,6 +142,7 @@ impl MemoTransport for ZingolibTransport {
             .map_err(|error| TransportError::Indexer(error.to_string()))?;
         secure_wallet(&client.wallet_path())
             .map_err(|error| TransportError::Indexer(error.to_string()))?;
+        self.chain.lock().await.hashes.clear();
         *self.synced_height.lock().await = Some(result.sync_end_height.into());
         Ok(())
     }
