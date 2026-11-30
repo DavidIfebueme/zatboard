@@ -48,7 +48,7 @@ D1. Transport. zingolib 8 for both the coordinator and the CLI, behind a `MemoTr
 
 D2. Identity. A challenge sent to the user's shielded mailbox, returned by the user to prove they can decrypt it, then an opaque session token. Rationale: memos carry no sender, and no shielded signature standard exists. This binds identity to a mailbox the user controls without inventing crypto.
 
-D3. Wire format, text-safe. The envelope is a 38-byte binary header plus a CBOR body, then base64url without padding, then sent as a UTF-8 memo. Rationale: zingolib's read path drops non-text memos, and a raw binary header with random ids is essentially never valid UTF-8. Base64 costs 4/3, so a 512-byte memo holds at most 384 raw bytes. Header 38 leaves 346 body bytes; the plan budgets 340. `debug decode` and hex logs keep it inspectable. The raw-bytes read path (`wallet_transactions` outputs) is a v1.1 option, not a dependency.
+D3. Wire format, text-safe. The envelope is a 38-byte binary header plus a compact length-prefixed binary body, then base64url without padding, then sent as a UTF-8 memo. Rationale: zingolib's read path drops non-text memos, and a raw binary header with random ids is essentially never valid UTF-8. Base64 costs 4/3, so a 512-byte memo holds at most 384 raw bytes. Header 38 leaves 346 body bytes; the plan budgets 340. The body is a hand-written codec because no CBOR crate resolves offline and JSON escaping wastes the budget. `debug decode` and hex logs keep it inspectable. The raw-bytes read path (`wallet_transactions` outputs) is a v1.1 option, not a dependency.
 
 D4. Storage. SQLite with WAL, a normalized schema, a single writer task, and real transactions. Rationale: the current whole-tree rewrite loses deletions and can corrupt on crash.
 
@@ -77,7 +77,7 @@ Envelope header, 38 bytes:
 | page | 1 |
 | pages | 1 |
 
-Body is CBOR. `version` is 1. `kind` is `Register`, `AuthRequest`, `Auth`, `Command`, or `Response`. `flags` carries `last_page` and `error`. A page body is at most 340 bytes. Every encoded envelope must be at most 512 bytes after base64url, and the encoder refuses to produce one that is not.
+The body is a compact length-prefixed binary codec. `version` is 1. `kind` is `Register`, `AuthRequest`, `Auth`, `Command`, or `Response`. `flags` carries `last_page` and `error`. A page body is at most 340 bytes. Every encoded envelope must be at most 512 bytes after base64url, and the encoder refuses to produce one that is not.
 
 ```rust
 enum Body {
@@ -127,7 +127,7 @@ Database tables:
 - `cursor(key, height, block_hash)`.
 - `audit(id, actor_id, action, target, at)`.
 
-Content limits: path at most 96 bytes, depth at most 6, name at most 32 bytes, content at most 200 bytes. These are chosen so a `Write` with a full path and full content still fits in 340 body bytes with CBOR overhead. v1.1 lifts them with chunked blobs.
+Content limits: path at most 96 bytes, depth at most 6, name at most 32 bytes, content at most 200 bytes. These are chosen so a `Write` with a full path and full content still fits in 340 body bytes with binary codec overhead. v1.1 lifts them with chunked blobs.
 
 ## 6. Protocol
 
@@ -169,7 +169,7 @@ Threats and mitigations:
 - Chat. Posting requires write on the folder; reading history requires read.
 - Path traversal. Parse into components, reject `.`, `..`, NUL, empty, depth over 6, names over 32 bytes, total path over 96 bytes.
 - Oversized input. Reject any memo over 512 bytes, any body that does not decode, any unknown version or kind.
-- Parser panic. Typed CBOR decoding plus a fuzz target.
+- Parser panic. Typed binary decoding plus a fuzz target.
 - SQLite corruption. WAL, transactions, single writer, `busy_timeout`, backup command.
 - Reorg. Finality depth, block-hash continuity, configurable rescan, idempotent commands.
 - Coordinator compromise. Content is readable by design. Document it. Do not claim E2E privacy.
