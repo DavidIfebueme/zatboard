@@ -14,9 +14,15 @@ Rejected: address signatures. ZIP 304 is a draft, and Orchard address signatures
 
 ## D3. Wire format
 
-The envelope is a 38-byte binary header plus a CBOR body, base64url encoded without padding. A 512-byte memo holds at most 384 raw bytes, leaving 346 body bytes. The plan budgets 340.
+The envelope is a 38-byte binary header plus a length-prefixed binary body, base64url encoded without padding. A 512-byte memo holds at most 384 raw bytes, leaving 346 body bytes. The plan budgets 340.
 
-Rejected: raw binary. zingolib's summary API keeps only text memos.
+The body starts with a tag byte and uses big-endian integers, `u16` byte lengths before UTF-8 strings, and fixed 16-byte fields for ids and challenges. A maximum `Write` with a 96-byte path and 200-byte content encodes to 303 bytes.
+
+Rejected: CBOR. No CBOR crate resolves offline in this environment, so the codec and its dependencies would not build.
+
+Rejected: JSON. Escaping quotes, backslashes, and control characters in a 200-byte content field can overflow the 346-byte budget, and a decoder has to reject duplicate keys and non-canonical numbers to stay deterministic.
+
+Rejected: raw binary memo. zingolib's summary API keeps only text memos, so the envelope is still base64 text.
 
 ## D4. Storage
 
@@ -49,3 +55,7 @@ Act after a configurable finality depth, default 10 on testnet and 6 on mainnet.
 ## D9. Addresses
 
 Board reply addresses must be unified addresses with a shielded receiver. Admin transfers accept any address that can receive a memo, which excludes transparent and TEX addresses. Both reject a UA with no shielded receiver.
+
+## D10. Validation boundary
+
+The wire handler validates the reply address with `wallet::parse_shielded_recipient` before calling `Identity::register`. The identity service validates the display name with `identity::validate_display_name`. The store enforces uniqueness. Internal callers and tests may call the identity service with already-validated input.

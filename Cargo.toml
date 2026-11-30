@@ -29,6 +29,7 @@ http = "1"
 rusqlite = { version = "0.29", features = ["bundled"] }
 lightwallet-protocol = "0.4"
 sha2 = "0.10"
+rand = "0.8"
 thiserror = "2"
 tokio = { version = "1", features = ["sync", "rt-multi-thread", "macros", "time"] }
 zcash_address = "0.14"

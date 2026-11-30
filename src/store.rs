@@ -1,8 +1,8 @@
 use std::path::Path;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use rusqlite::{params, Connection, OptionalExtension};
+use rusqlite::{params, Connection, ErrorCode, OptionalExtension};
 
 use crate::cursor::Cursor;
 use crate::transport::InboundMemo;
@@ -23,10 +23,60 @@ CREATE TABLE IF NOT EXISTS inbound (
     text TEXT NOT NULL DEFAULT '',
     PRIMARY KEY (txid, memo_key)
 );
+CREATE TABLE IF NOT EXISTS users (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    reply_ua TEXT NOT NULL UNIQUE,
+    display_name TEXT NOT NULL UNIQUE COLLATE NOCASE,
+    is_admin INTEGER NOT NULL DEFAULT 0,
+    status TEXT NOT NULL CHECK (status IN ('pending', 'active')),
+    created_at INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS sessions (
+    token_hash BLOB PRIMARY KEY,
+    user_id INTEGER NOT NULL REFERENCES users(id),
+    created_at INTEGER NOT NULL,
+    expires_at INTEGER NOT NULL,
+    revoked_at INTEGER
+);
+CREATE TABLE IF NOT EXISTS invites (
+    code_hash BLOB PRIMARY KEY,
+    created_by INTEGER,
+    created_at INTEGER NOT NULL,
+    expires_at INTEGER NOT NULL,
+    used_by INTEGER REFERENCES users(id),
+    used_at INTEGER,
+    revoked_at INTEGER
+);
+CREATE TABLE IF NOT EXISTS challenges (
+    challenge_hash BLOB PRIMARY KEY,
+    user_id INTEGER NOT NULL REFERENCES users(id),
+    created_at INTEGER NOT NULL,
+    expires_at INTEGER NOT NULL,
+    used_at INTEGER
+);
+CREATE TABLE IF NOT EXISTS audit (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    actor_id INTEGER,
+    action TEXT NOT NULL,
+    target TEXT,
+    at INTEGER NOT NULL
+);
 ";
 
+const USER_COLUMNS: &str = "id, reply_ua, display_name, is_admin, status";
+
+#[derive(Clone)]
 pub struct Store {
-    connection: Mutex<Connection>,
+    connection: Arc<Mutex<Connection>>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct User {
+    pub id: i64,
+    pub reply_ua: String,
+    pub display_name: String,
+    pub is_admin: bool,
+    pub status: String,
 }
 
 impl Store {
@@ -53,15 +103,18 @@ impl Store {
             .map_err(|error| StoreError::Migration(error.to_string()))?;
         migrate(&connection)?;
         Ok(Self {
-            connection: Mutex::new(connection),
+            connection: Arc::new(Mutex::new(connection)),
         })
     }
 
-    pub fn cursor(&self) -> Result<Option<Cursor>, StoreError> {
-        let connection = self
-            .connection
+    fn lock(&self) -> Result<MutexGuard<'_, Connection>, StoreError> {
+        self.connection
             .lock()
-            .map_err(|_| StoreError::Read("store lock poisoned".to_string()))?;
+            .map_err(|_| StoreError::Write("store lock poisoned".to_string()))
+    }
+
+    pub fn cursor(&self) -> Result<Option<Cursor>, StoreError> {
+        let connection = self.lock()?;
         let mut statement = connection
             .prepare("SELECT height, block_hash FROM cursor WHERE id = 1")
             .map_err(|error| StoreError::Read(error.to_string()))?;
@@ -87,10 +140,7 @@ impl Store {
     }
 
     pub fn set_cursor(&self, cursor: Cursor) -> Result<(), StoreError> {
-        let connection = self
-            .connection
-            .lock()
-            .map_err(|_| StoreError::Write("store lock poisoned".to_string()))?;
+        let connection = self.lock()?;
         connection
             .execute(
                 "INSERT INTO cursor (id, height, block_hash) VALUES (1, ?1, ?2)
@@ -105,10 +155,7 @@ impl Store {
 
     pub fn claim_inbound(&self, memo: &InboundMemo) -> Result<bool, StoreError> {
         let received_at = now();
-        let mut connection = self
-            .connection
-            .lock()
-            .map_err(|_| StoreError::Write("store lock poisoned".to_string()))?;
+        let mut connection = self.lock()?;
         let transaction = connection
             .transaction()
             .map_err(|error| StoreError::Write(error.to_string()))?;
@@ -142,10 +189,7 @@ impl Store {
 
     pub fn mark_processed(&self, memo: &InboundMemo) -> Result<(), StoreError> {
         let processed_at = now();
-        let connection = self
-            .connection
-            .lock()
-            .map_err(|_| StoreError::Write("store lock poisoned".to_string()))?;
+        let connection = self.lock()?;
         let updated = connection
             .execute(
                 "UPDATE inbound SET processed_at = ?1 WHERE txid = ?2 AND memo_key = ?3",
@@ -159,10 +203,7 @@ impl Store {
     }
 
     pub fn pending(&self) -> Result<Vec<InboundMemo>, StoreError> {
-        let connection = self
-            .connection
-            .lock()
-            .map_err(|_| StoreError::Read("store lock poisoned".to_string()))?;
+        let connection = self.lock()?;
         let mut statement = connection
             .prepare(
                 "SELECT txid, memo_key, height, block_hash, text
@@ -207,6 +248,281 @@ impl Store {
         }
         Ok(memos)
     }
+
+    pub fn create_invite(
+        &self,
+        code_hash: [u8; 32],
+        created_by: Option<i64>,
+        now: i64,
+        expires_at: i64,
+    ) -> Result<(), StoreError> {
+        let connection = self.lock()?;
+        connection
+            .execute(
+                "INSERT INTO invites (code_hash, created_by, created_at, expires_at, used_by, used_at, revoked_at)
+                 VALUES (?1, ?2, ?3, ?4, NULL, NULL, NULL)",
+                params![code_hash.as_slice(), created_by, now, expires_at],
+            )
+            .map_err(|error| StoreError::Write(error.to_string()))?;
+        Ok(())
+    }
+
+    pub fn revoke_invite(&self, code_hash: [u8; 32], now: i64) -> Result<(), StoreError> {
+        let connection = self.lock()?;
+        connection
+            .execute(
+                "UPDATE invites SET revoked_at = ?2
+                 WHERE code_hash = ?1 AND used_at IS NULL AND revoked_at IS NULL",
+                params![code_hash.as_slice(), now],
+            )
+            .map_err(|error| StoreError::Write(error.to_string()))?;
+        Ok(())
+    }
+
+    pub fn register_user(
+        &self,
+        code_hash: [u8; 32],
+        reply_ua: &str,
+        display_name: &str,
+        now: i64,
+    ) -> Result<i64, StoreError> {
+        let mut connection = self.lock()?;
+        let transaction = connection
+            .transaction()
+            .map_err(|error| StoreError::Write(error.to_string()))?;
+        let usable: Option<i64> = transaction
+            .query_row(
+                "SELECT 1 FROM invites
+                 WHERE code_hash = ?1 AND used_at IS NULL AND revoked_at IS NULL AND expires_at > ?2",
+                params![code_hash.as_slice(), now],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(|error| StoreError::Read(error.to_string()))?;
+        if usable.is_none() {
+            return Err(StoreError::InviteUnavailable);
+        }
+        transaction
+            .execute(
+                "INSERT INTO users (reply_ua, display_name, is_admin, status, created_at)
+                 VALUES (?1, ?2, 0, 'pending', ?3)",
+                params![reply_ua, display_name, now],
+            )
+            .map_err(conflict_or_write)?;
+        let user_id = transaction.last_insert_rowid();
+        transaction
+            .execute(
+                "UPDATE invites SET used_by = ?2, used_at = ?3 WHERE code_hash = ?1",
+                params![code_hash.as_slice(), user_id, now],
+            )
+            .map_err(|error| StoreError::Write(error.to_string()))?;
+        transaction
+            .commit()
+            .map_err(|error| StoreError::Write(error.to_string()))?;
+        Ok(user_id)
+    }
+
+    pub fn create_user(
+        &self,
+        reply_ua: &str,
+        display_name: &str,
+        is_admin: bool,
+        now: i64,
+    ) -> Result<i64, StoreError> {
+        let connection = self.lock()?;
+        connection
+            .execute(
+                "INSERT INTO users (reply_ua, display_name, is_admin, status, created_at)
+                 VALUES (?1, ?2, ?3, 'active', ?4)",
+                params![reply_ua, display_name, if is_admin { 1 } else { 0 }, now],
+            )
+            .map_err(conflict_or_write)?;
+        Ok(connection.last_insert_rowid())
+    }
+
+    pub fn activate_user(&self, user_id: i64) -> Result<(), StoreError> {
+        let connection = self.lock()?;
+        connection
+            .execute(
+                "UPDATE users SET status = 'active' WHERE id = ?1 AND status = 'pending'",
+                [user_id],
+            )
+            .map_err(|error| StoreError::Write(error.to_string()))?;
+        Ok(())
+    }
+
+    pub fn user_by_reply(&self, reply_ua: &str) -> Result<Option<User>, StoreError> {
+        let connection = self.lock()?;
+        let mut statement = connection
+            .prepare(&format!(
+                "SELECT {USER_COLUMNS} FROM users WHERE reply_ua = ?1"
+            ))
+            .map_err(|error| StoreError::Read(error.to_string()))?;
+        statement
+            .query_row([reply_ua], user_from_row)
+            .optional()
+            .map_err(|error| StoreError::Read(error.to_string()))
+    }
+
+    pub fn user_by_id(&self, id: i64) -> Result<Option<User>, StoreError> {
+        let connection = self.lock()?;
+        let mut statement = connection
+            .prepare(&format!("SELECT {USER_COLUMNS} FROM users WHERE id = ?1"))
+            .map_err(|error| StoreError::Read(error.to_string()))?;
+        statement
+            .query_row([id], user_from_row)
+            .optional()
+            .map_err(|error| StoreError::Read(error.to_string()))
+    }
+
+    pub fn user_by_name(&self, display_name: &str) -> Result<Option<User>, StoreError> {
+        let connection = self.lock()?;
+        let mut statement = connection
+            .prepare(&format!(
+                "SELECT {USER_COLUMNS} FROM users WHERE display_name = ?1"
+            ))
+            .map_err(|error| StoreError::Read(error.to_string()))?;
+        statement
+            .query_row([display_name], user_from_row)
+            .optional()
+            .map_err(|error| StoreError::Read(error.to_string()))
+    }
+
+    pub fn create_session(
+        &self,
+        token_hash: [u8; 32],
+        user_id: i64,
+        now: i64,
+        expires_at: i64,
+    ) -> Result<(), StoreError> {
+        let connection = self.lock()?;
+        connection
+            .execute(
+                "INSERT INTO sessions (token_hash, user_id, created_at, expires_at, revoked_at)
+                 VALUES (?1, ?2, ?3, ?4, NULL)",
+                params![token_hash.as_slice(), user_id, now, expires_at],
+            )
+            .map_err(|error| StoreError::Write(error.to_string()))?;
+        Ok(())
+    }
+
+    pub fn session_user(&self, token_hash: [u8; 32], now: i64) -> Result<Option<User>, StoreError> {
+        let connection = self.lock()?;
+        let mut statement = connection
+            .prepare(&format!(
+                "SELECT {USER_COLUMNS}
+                 FROM sessions JOIN users ON users.id = sessions.user_id
+                 WHERE sessions.token_hash = ?1
+                   AND sessions.revoked_at IS NULL
+                   AND sessions.expires_at > ?2
+                   AND users.status = 'active'"
+            ))
+            .map_err(|error| StoreError::Read(error.to_string()))?;
+        statement
+            .query_row(params![token_hash.as_slice(), now], user_from_row)
+            .optional()
+            .map_err(|error| StoreError::Read(error.to_string()))
+    }
+
+    pub fn revoke_session(&self, token_hash: [u8; 32], now: i64) -> Result<(), StoreError> {
+        let connection = self.lock()?;
+        connection
+            .execute(
+                "UPDATE sessions SET revoked_at = ?2
+                 WHERE token_hash = ?1 AND revoked_at IS NULL",
+                params![token_hash.as_slice(), now],
+            )
+            .map_err(|error| StoreError::Write(error.to_string()))?;
+        Ok(())
+    }
+
+    pub fn create_challenge(
+        &self,
+        challenge_hash: [u8; 32],
+        user_id: i64,
+        now: i64,
+        expires_at: i64,
+    ) -> Result<(), StoreError> {
+        let connection = self.lock()?;
+        connection
+            .execute(
+                "INSERT INTO challenges (challenge_hash, user_id, created_at, expires_at, used_at)
+                 VALUES (?1, ?2, ?3, ?4, NULL)",
+                params![challenge_hash.as_slice(), user_id, now, expires_at],
+            )
+            .map_err(|error| StoreError::Write(error.to_string()))?;
+        Ok(())
+    }
+
+    pub fn consume_challenge(
+        &self,
+        challenge_hash: [u8; 32],
+        now: i64,
+    ) -> Result<Option<i64>, StoreError> {
+        let mut connection = self.lock()?;
+        let transaction = connection
+            .transaction()
+            .map_err(|error| StoreError::Write(error.to_string()))?;
+        let user_id: Option<i64> = transaction
+            .query_row(
+                "SELECT user_id FROM challenges
+                 WHERE challenge_hash = ?1 AND used_at IS NULL AND expires_at > ?2",
+                params![challenge_hash.as_slice(), now],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(|error| StoreError::Read(error.to_string()))?;
+        let Some(user_id) = user_id else {
+            return Ok(None);
+        };
+        let updated = transaction
+            .execute(
+                "UPDATE challenges SET used_at = ?2
+                 WHERE challenge_hash = ?1 AND used_at IS NULL",
+                params![challenge_hash.as_slice(), now],
+            )
+            .map_err(|error| StoreError::Write(error.to_string()))?;
+        transaction
+            .commit()
+            .map_err(|error| StoreError::Write(error.to_string()))?;
+        Ok((updated == 1).then_some(user_id))
+    }
+
+    pub fn audit(
+        &self,
+        actor_id: Option<i64>,
+        action: &str,
+        target: Option<&str>,
+        now: i64,
+    ) -> Result<(), StoreError> {
+        let connection = self.lock()?;
+        connection
+            .execute(
+                "INSERT INTO audit (actor_id, action, target, at) VALUES (?1, ?2, ?3, ?4)",
+                params![actor_id, action, target, now],
+            )
+            .map_err(|error| StoreError::Write(error.to_string()))?;
+        Ok(())
+    }
+}
+
+fn user_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<User> {
+    Ok(User {
+        id: row.get(0)?,
+        reply_ua: row.get(1)?,
+        display_name: row.get(2)?,
+        is_admin: row.get::<_, i64>(3)? != 0,
+        status: row.get(4)?,
+    })
+}
+
+fn conflict_or_write(error: rusqlite::Error) -> StoreError {
+    if let rusqlite::Error::SqliteFailure(inner, _) = &error {
+        if inner.code == ErrorCode::ConstraintViolation {
+            return StoreError::Conflict;
+        }
+    }
+    StoreError::Write(error.to_string())
 }
 
 fn now() -> i64 {
@@ -217,13 +533,13 @@ fn now() -> i64 {
 }
 
 fn migrate(connection: &Connection) -> Result<(), StoreError> {
-    let columns = inbound_columns(connection)?;
-    if !columns.iter().any(|column| column == "processed_at") {
+    let inbound = table_columns(connection, "inbound")?;
+    if !inbound.iter().any(|column| column == "processed_at") {
         connection
             .execute("ALTER TABLE inbound ADD COLUMN processed_at INTEGER", [])
             .map_err(|error| StoreError::Migration(error.to_string()))?;
     }
-    if !columns.iter().any(|column| column == "text") {
+    if !inbound.iter().any(|column| column == "text") {
         connection
             .execute(
                 "ALTER TABLE inbound ADD COLUMN text TEXT NOT NULL DEFAULT ''",
@@ -231,12 +547,18 @@ fn migrate(connection: &Connection) -> Result<(), StoreError> {
             )
             .map_err(|error| StoreError::Migration(error.to_string()))?;
     }
+    let invites = table_columns(connection, "invites")?;
+    if !invites.iter().any(|column| column == "revoked_at") {
+        connection
+            .execute("ALTER TABLE invites ADD COLUMN revoked_at INTEGER", [])
+            .map_err(|error| StoreError::Migration(error.to_string()))?;
+    }
     Ok(())
 }
 
-fn inbound_columns(connection: &Connection) -> Result<Vec<String>, StoreError> {
+fn table_columns(connection: &Connection, table: &str) -> Result<Vec<String>, StoreError> {
     let mut statement = connection
-        .prepare("PRAGMA table_info(inbound)")
+        .prepare(&format!("PRAGMA table_info({table})"))
         .map_err(|error| StoreError::Migration(error.to_string()))?;
     let rows = statement
         .query_map([], |row| row.get::<_, String>(1))
@@ -270,6 +592,10 @@ pub enum StoreError {
     Migration(String),
     #[error("corrupt block hash stored at height {height}")]
     CorruptHash { height: u32 },
+    #[error("user reply address or display name already exists")]
+    Conflict,
+    #[error("invite is used or expired")]
+    InviteUnavailable,
 }
 
 #[cfg(test)]
@@ -285,6 +611,13 @@ mod tests {
             block_hash: [height as u8; 32],
             text: format!("memo-{txid}"),
         }
+    }
+
+    fn open() -> (tempfile::TempDir, std::path::PathBuf, Store) {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("zatboard.db");
+        let store = Store::open(&path).unwrap();
+        (dir, path, store)
     }
 
     #[test]
@@ -352,5 +685,199 @@ mod tests {
         let old = memo("tx-old", [1; 32], 1);
         assert!(store.claim_inbound(&old).unwrap());
         assert_eq!(store.pending().unwrap(), vec![old]);
+    }
+
+    #[test]
+    fn migrates_identity_tables_into_a_phase_one_database() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("old.db");
+        {
+            let connection = Connection::open(&path).unwrap();
+            connection
+                .execute_batch(
+                    "CREATE TABLE cursor (
+                        id INTEGER PRIMARY KEY CHECK (id = 1),
+                        height INTEGER NOT NULL,
+                        block_hash BLOB NOT NULL
+                    );
+                    CREATE TABLE inbound (
+                        txid TEXT NOT NULL,
+                        memo_key BLOB NOT NULL,
+                        height INTEGER NOT NULL,
+                        block_hash BLOB NOT NULL,
+                        received_at INTEGER NOT NULL,
+                        processed_at INTEGER,
+                        text TEXT NOT NULL DEFAULT '',
+                        PRIMARY KEY (txid, memo_key)
+                    );",
+                )
+                .unwrap();
+        }
+        let store = Store::open(&path).unwrap();
+        store.create_invite([1; 32], None, 10, 100).unwrap();
+        let user_id = store.create_user("u1old", "olduser", false, 10).unwrap();
+        assert_eq!(store.user_by_id(user_id).unwrap().unwrap().status, "active");
+    }
+
+    #[test]
+    fn invites_are_single_use_and_expire() {
+        let (_dir, _path, store) = open();
+        store.create_invite([1; 32], None, 10, 200).unwrap();
+        assert!(store
+            .register_user([1; 32], "u1first", "first", 100)
+            .is_ok());
+        assert!(matches!(
+            store.register_user([1; 32], "u1second", "second", 101),
+            Err(StoreError::InviteUnavailable)
+        ));
+        assert!(store.user_by_reply("u1second").unwrap().is_none());
+
+        store.create_invite([2; 32], None, 10, 100).unwrap();
+        assert!(matches!(
+            store.register_user([2; 32], "u1late", "late", 101),
+            Err(StoreError::InviteUnavailable)
+        ));
+        assert!(store.user_by_reply("u1late").unwrap().is_none());
+    }
+
+    #[test]
+    fn revokes_an_invite() {
+        let (_dir, _path, store) = open();
+        store.create_invite([4; 32], None, 10, 200).unwrap();
+        store.revoke_invite([4; 32], 20).unwrap();
+        assert!(matches!(
+            store.register_user([4; 32], "u1revoked", "revoked", 30),
+            Err(StoreError::InviteUnavailable)
+        ));
+    }
+
+    #[test]
+    fn failed_user_insert_leaves_the_invite_redeemable() {
+        let (_dir, _path, store) = open();
+        store.create_invite([5; 32], None, 10, 200).unwrap();
+        store.register_user([5; 32], "u1one", "same", 100).unwrap();
+        store.create_invite([6; 32], None, 10, 200).unwrap();
+        assert!(matches!(
+            store.register_user([6; 32], "u1two", "same", 100),
+            Err(StoreError::Conflict)
+        ));
+        assert!(store
+            .register_user([6; 32], "u1three", "different", 100)
+            .is_ok());
+    }
+
+    #[test]
+    fn register_user_refuses_an_unusable_invite_without_creating_a_user() {
+        let (_dir, _path, store) = open();
+        store.create_invite([1; 32], None, 10, 200).unwrap();
+        let first = store
+            .register_user([1; 32], "u1first", "first", 100)
+            .unwrap();
+        assert!(store
+            .register_user([1; 32], "u1second", "second", 100)
+            .is_err());
+        assert!(store.user_by_reply("u1second").unwrap().is_none());
+
+        store.create_invite([2; 32], None, 10, 100).unwrap();
+        assert!(store.register_user([2; 32], "u1late", "late", 101).is_err());
+        assert!(store.user_by_reply("u1late").unwrap().is_none());
+
+        assert_eq!(
+            store.user_by_id(first).unwrap().unwrap().display_name,
+            "first"
+        );
+    }
+
+    #[test]
+    fn registered_users_are_pending_until_activation() {
+        let (_dir, _path, store) = open();
+        store.create_invite([3; 32], None, 10, 200).unwrap();
+        let user_id = store
+            .register_user([3; 32], "u1pending", "pending", 100)
+            .unwrap();
+        assert_eq!(
+            store.user_by_id(user_id).unwrap().unwrap().status,
+            "pending"
+        );
+        store.create_session([9; 32], user_id, 100, 1_000).unwrap();
+        assert!(store.session_user([9; 32], 100).unwrap().is_none());
+        store.activate_user(user_id).unwrap();
+        assert!(store.session_user([9; 32], 100).unwrap().is_some());
+    }
+
+    #[test]
+    fn duplicate_reply_and_display_name_conflict() {
+        let (_dir, _path, store) = open();
+        store.create_user("u1alice", "Alice", false, 10).unwrap();
+        assert!(matches!(
+            store.create_user("u1alice", "other", false, 11),
+            Err(StoreError::Conflict)
+        ));
+        assert!(matches!(
+            store.create_user("u1other", "alice", false, 12),
+            Err(StoreError::Conflict)
+        ));
+        assert_eq!(
+            store.user_by_name("ALICE").unwrap().unwrap().reply_ua,
+            "u1alice"
+        );
+    }
+
+    #[test]
+    fn sessions_expire_and_revoke() {
+        let (_dir, _path, store) = open();
+        let user_id = store
+            .create_user("u1session", "session", false, 10)
+            .unwrap();
+        store.create_session([1; 32], user_id, 100, 200).unwrap();
+        assert!(store.session_user([1; 32], 199).unwrap().is_some());
+        assert!(store.session_user([1; 32], 200).unwrap().is_none());
+
+        store.revoke_session([1; 32], 150).unwrap();
+        assert!(store.session_user([1; 32], 151).unwrap().is_none());
+    }
+
+    #[test]
+    fn challenges_are_one_time_and_expire() {
+        let (_dir, _path, store) = open();
+        let user_id = store
+            .create_user("u1challenge", "challenge", false, 10)
+            .unwrap();
+        store.create_challenge([1; 32], user_id, 100, 200).unwrap();
+        assert_eq!(
+            store.consume_challenge([1; 32], 150).unwrap(),
+            Some(user_id)
+        );
+        assert_eq!(store.consume_challenge([1; 32], 150).unwrap(), None);
+
+        store.create_challenge([2; 32], user_id, 100, 200).unwrap();
+        assert_eq!(store.consume_challenge([2; 32], 200).unwrap(), None);
+        assert_eq!(
+            store.consume_challenge([2; 32], 199).unwrap(),
+            Some(user_id)
+        );
+    }
+
+    #[test]
+    fn audit_rows_persist() {
+        let (_dir, path, store) = open();
+        store
+            .audit(Some(4), "invite.create", Some("code"), 100)
+            .unwrap();
+        store.audit(None, "board.start", None, 101).unwrap();
+        drop(store);
+        let connection = Connection::open(&path).unwrap();
+        let rows: i64 = connection
+            .query_row("SELECT COUNT(*) FROM audit", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(rows, 2);
+        let action: String = connection
+            .query_row(
+                "SELECT action FROM audit WHERE actor_id = 4 AND target = 'code'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(action, "invite.create");
     }
 }
