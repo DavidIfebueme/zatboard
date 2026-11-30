@@ -270,10 +270,13 @@ impl Fs {
         if !self.can_write(user, &folder)? {
             return Err(FsError::Denied);
         }
-        self.store
+        let inserted = self
+            .store
             .add_chat(folder.id, user.id, request_id, text, now)?;
-        self.store
-            .audit(Some(user.id), "fs.chat", Some(&path.display()), now)?;
+        if inserted {
+            self.store
+                .audit(Some(user.id), "fs.chat", Some(&path.display()), now)?;
+        }
         Ok("posted".to_string())
     }
 

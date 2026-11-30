@@ -465,7 +465,7 @@ fn backoff_seconds(attempts: u32) -> i64 {
     if attempts == 0 {
         return 0;
     }
-    let exponent = i64::from(attempts.min(7));
+    let exponent = i64::from(attempts.saturating_sub(1).min(7));
     (30 * (1 << exponent)).min(3600)
 }
 

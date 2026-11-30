@@ -202,12 +202,14 @@ async fn poll(args: &[String]) -> Result<(), String> {
         ));
     }
     if report.pending > 0 {
-        let reason = report.last_error.unwrap_or_else(|| "unknown".to_string());
-        eprintln!(
-            "outbox retry pending: {} pages queued after: {reason}",
-            report.pending
-        );
-        return Err(format!("outbox has {} queued pages", report.pending));
+        if let Some(reason) = report.last_error {
+            eprintln!(
+                "outbox retry pending: {} pages queued after: {reason}",
+                report.pending
+            );
+            return Err(format!("outbox has {} queued pages", report.pending));
+        }
+        println!("outbox_waiting={}", report.pending);
     }
     println!("outbox_sent={}", report.sent);
     Ok(())

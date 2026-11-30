@@ -853,9 +853,9 @@ impl Store {
         request_id: [u8; 16],
         body: &str,
         now: i64,
-    ) -> Result<(), StoreError> {
+    ) -> Result<bool, StoreError> {
         let connection = self.lock()?;
-        connection
+        let changed = connection
             .execute(
                 "INSERT INTO chats (node_id, user_id, request_id, body, created_at)
                  VALUES (
@@ -869,7 +869,7 @@ impl Store {
                 params![node_id, user_id, request_id.as_slice(), body, now],
             )
             .map_err(|error| StoreError::Write(error.to_string()))?;
-        Ok(())
+        Ok(changed == 1)
     }
 
     pub fn history(
@@ -1265,6 +1265,13 @@ fn insert_pages(
     pages: &[PageText],
     now: i64,
 ) -> Result<(), StoreError> {
+    let last_page = pages.last().map(|page| i64::from(page.page)).unwrap_or(0);
+    transaction
+        .execute(
+            "DELETE FROM outbox WHERE user_id = ?1 AND request_id = ?2 AND page > ?3",
+            params![user_id, request_id.as_slice(), last_page],
+        )
+        .map_err(|error| StoreError::Write(error.to_string()))?;
     for page in pages {
         transaction
             .execute(
@@ -1859,12 +1866,12 @@ mod tests {
         let user = store.create_user("u1alice", "alice", false, 10).unwrap();
         store.ensure_root(user, 10).unwrap();
         let board = store.child(ROOT_ID, BOARD_NAME).unwrap().unwrap();
-        store
+        assert!(store
             .add_chat(board.id, user, [7; 16], "hello", 10)
-            .unwrap();
-        store
+            .unwrap());
+        assert!(!store
             .add_chat(board.id, user, [7; 16], "hello", 11)
-            .unwrap();
+            .unwrap());
         assert_eq!(store.history(board.id, 10, None).unwrap().len(), 1);
     }
 
