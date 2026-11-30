@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.2.0 - 2026-11-30
 
 ### Added
 - Filesystem and chat commands with ancestor ACLs and an audit trail.
@@ -19,7 +19,7 @@
 - Add the operations guide, threat model, Docker and systemd scaffolding, config example, and release workflow.
 - Add the contributor and security policies.
 
-### Planned for 0.2.0
+### Known gaps
 - A health endpoint and structured logs.
 - The monthly fee ceiling and per-send fee accounting.
 - A 72-hour testnet soak before mainnet.

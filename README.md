@@ -19,16 +19,17 @@ ZatBoard is a filesystem-style bulletin board and chat that runs over Zcash shie
 
 ## Status
 
-The v0.2 rewrite is in progress. Testnet first, mainnet only after the Phase 7 soak.
+v0.2.0 is released for testnet. Mainnet waits for a 72-hour soak on a host that stays up.
 
 The coordinator in this tree ships wallet bootstrap, indexer checks, invite creation, listing, and revocation, user listing, banning, and unbanning, register, auth, logout, whoami, ingest, `poll`, `doctor`, `transfer` with a confirmation gate, the filesystem commands (`mkdir`, `write`, `ls`, `cat`, `rm`, `chmod`, `grant`, `revoke`), and `admin init`. The user CLI ships `init`, `join`, `login`, `logout`, `boards add|list|use`, `status`, the filesystem and chat commands, and `whoami`.
 
-Pending before 0.2.0 is complete:
+Known gaps after 0.2.0:
 
 - A health endpoint. There is no `/health` listener.
 - Structured logs. Output is plain lines on stdout and stderr.
 - A monthly fee ceiling in the config and the send path.
 - Fee accounting per reply.
+- A 72-hour testnet soak on a host that stays up.
 
 No Phase 6 admin command is missing after this tree: `invite list`, `user list`, `user ban`, and `user unban` ship here.
 
@@ -50,7 +51,7 @@ The 0.1.0 release on crates.io does not work. Do not install it.
 
 ## Download
 
-The `v0.2.0` tag publishes these artifacts on the GitHub release page:
+The `v0.2.0` release publishes these artifacts on the GitHub release page:
 
 - `zatboard-v0.2.0-linux-x86_64.tar.gz` for the member CLI.
 - `zatboard-coordinator-v0.2.0-linux-x86_64.tar.gz` for the coordinator.
@@ -208,7 +209,7 @@ The protocol splits a response larger than one page. The client fetches pages on
 
 - Invite-only. There is no public registration path and no proof of work.
 - Challenge auth. The coordinator sends a random challenge to the member's shielded address and issues a token only when the member returns it. This proves mailbox control without a shielded signature standard.
-- Hashed secrets. Session tokens and invite codes are stored as SHA-256 hashes. The CLI will keep the raw token in a mode 0600 file.
+- Hashed secrets. Session tokens and invite codes are stored as SHA-256 hashes. The CLI keeps the raw token in a mode 0600 file.
 - ACLs. Reads require read permission on every ancestor. Writes require write permission on the parent and the target. Reads of missing and forbidden paths return the same error.
 - Audit. The database has an audit table, and every filesystem mutation writes a row to it. Admin CLI actions do not write audit rows yet.
 - Trusted coordinator. The coordinator is trusted with all content. There is no end-to-end encryption between users.
