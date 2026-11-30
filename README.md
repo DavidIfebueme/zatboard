@@ -21,13 +21,22 @@ ZatBoard is a filesystem-style bulletin board and chat that runs over Zcash shie
 
 The v0.2 rewrite is in progress. Testnet first, mainnet only after the Phase 7 soak.
 
-The coordinator in this tree ships wallet bootstrap, indexer checks, invite creation and revocation, register, auth, logout, whoami, ingest, `poll`, the filesystem commands (`mkdir`, `write`, `ls`, `cat`, `rm`, `chmod`, `grant`, `revoke`), and `admin init`. The remaining admin commands and the user CLI are later phases. The quickstarts below describe the v0.2 release surface and mark the commands that are not here yet.
+The coordinator in this tree ships wallet bootstrap, indexer checks, invite creation, listing, and revocation, user listing, banning, and unbanning, register, auth, logout, whoami, ingest, `poll`, `doctor`, `transfer` with a confirmation gate, the filesystem commands (`mkdir`, `write`, `ls`, `cat`, `rm`, `chmod`, `grant`, `revoke`), and `admin init`. The user CLI is the Phase 5 surface. The quickstarts below describe the v0.2 release surface and mark the commands that are not here yet.
+
+Pending before 0.2.0 is complete:
+
+- A health endpoint. There is no `/health` listener.
+- Structured logs. Output is plain lines on stdout and stderr.
+- A monthly fee ceiling in the config and the send path.
+- Fee accounting per reply.
+
+No Phase 6 admin command is missing after this tree: `invite list`, `user list`, `user ban`, and `user unban` ship here.
 
 The 0.1.0 release on crates.io does not work. Do not install it.
 
 ## Architecture
 
-- CLI. Embeds zingolib, keeps a wallet per machine, and stores one token per board in `~/.zatboard/boards/<name>.conf` with mode 0600. The CLI is the Phase 5 surface.
+- CLI. Embeds zingolib, keeps a wallet per machine, and stores one file per board in `~/.zatboard/boards/<name>.conf` with mode 0600. The file holds `address`, `reply`, `token`, and `protocol` keys. The CLI is the Phase 5 surface.
 - Coordinator. A separate process with its own zingolib wallet, a SQLite database in WAL mode, a single writer, and a durable ingest cursor. `poll` runs one ingest cycle. Run it from a timer or a loop.
 - Transport. zingolib 8.0.0 for both roles, behind the `MemoTransport` trait. The coordinator syncs before every send so a transaction is not built against a stale tip.
 - Indexer options. zingolib speaks the lightwalletd gRPC protocol, so any compatible server works:
@@ -39,9 +48,46 @@ The 0.1.0 release on crates.io does not work. Do not install it.
 - Blocks. NU7 set the target spacing to 25 seconds. The coordinator works in heights, not seconds, so a future spacing change does not break the cursor.
 - Memos. Sapling, Orchard, and Ironwood memos hold 512 bytes. ZatBoard uses base64url text so zingolib's summary API can read it back.
 
+## Download
+
+The `v0.2.0` tag publishes these artifacts on the GitHub release page:
+
+- `zatboard-v0.2.0-linux-x86_64.tar.gz` for the member CLI.
+- `zatboard-coordinator-v0.2.0-linux-x86_64.tar.gz` for the coordinator.
+- The same two tarballs for macOS `aarch64` and `x86_64`.
+- A `.sha256` file beside every tarball.
+- The `ghcr.io/davidifebueme/zatboard:0.2.0` image on GHCR.
+
+Download from https://github.com/DavidIfebueme/zatboard/releases/tag/v0.2.0, check the `.sha256`, and put the binaries on `PATH`. The same tag publishes the 0.2.0 crate, so `cargo install zatboard --version 0.2.0 --locked` is a third path. The 0.1.0 crate on crates.io does not work.
+
+## Docker quickstart
+
+This path needs Docker and no source checkout. The image carries both binaries.
+
+```sh
+mkdir -p zatboard-data zatboard-config
+docker run --rm -u "$(id -u):$(id -g)" -e HOME=/var/lib/zatboard \
+  -v "$PWD/zatboard-data:/var/lib/zatboard" \
+  -v "$PWD/zatboard-config:/etc/zatboard" \
+  ghcr.io/davidifebueme/zatboard:0.2.0 \
+  init --data-dir /var/lib/zatboard \
+  --config /etc/zatboard/coordinator.conf \
+  --indexer https://testnet.zec.rocks:443 \
+  --chain testnet
+
+docker run -d --name zatboard-coordinator --restart unless-stopped \
+  -u "$(id -u):$(id -g)" -e HOME=/var/lib/zatboard \
+  -v "$PWD/zatboard-data:/var/lib/zatboard" \
+  -v "$PWD/zatboard-config:/etc/zatboard" \
+  --entrypoint sh ghcr.io/davidifebueme/zatboard:0.2.0 \
+  -c "while true; do zatboard-coordinator poll --config /etc/zatboard/coordinator.conf; sleep 30; done"
+```
+
+The config directory must be writable for `init`. Keep the data directory on durable storage: it holds the wallet, the seed, and the database.
+
 ## Coordinator quickstart
 
-Install from source. The v0.2 rewrite is not on crates.io.
+Build from source when you want the checkout.
 
 ```sh
 git clone https://github.com/DavidIfebueme/zatboard
@@ -72,7 +118,7 @@ Testnet faucets include Fauzec, Valar, and `npx zcash-faucet <address>`. TAZ has
 
 Choose an indexer. Use a public lightwalletd or Zebra endpoint, or self-host Zebra 7 with its gRPC server. Change `indexer` in `coordinator.conf` and restart the poll loop. `docs/run-a-board.md` covers both paths.
 
-Create the admin. This command lands with the filesystem phase. It marks the reply address as an active admin and creates the root and `/board` nodes.
+Create the admin. It marks the reply address as an active admin and creates the root and `/board` nodes.
 
 ```sh
 zatboard-coordinator admin init \
@@ -91,6 +137,12 @@ Run the coordinator. `poll` is one cycle, not a daemon. Use the systemd timer or
 
 ```sh
 zatboard-coordinator poll --config "$HOME/zatboard/coordinator.conf"
+```
+
+Run `doctor` to check the config, wallet sync, indexer protocol, balance, and database integrity in one pass.
+
+```sh
+zatboard-coordinator doctor --config "$HOME/zatboard/coordinator.conf"
 ```
 
 Back up the data directory and config while `poll` is stopped. The database uses WAL, so a plain file copy while it runs can be inconsistent. The runbook has the full procedure.
@@ -158,7 +210,7 @@ The protocol splits a response larger than one page. The client fetches pages on
 - Challenge auth. The coordinator sends a random challenge to the member's shielded address and issues a token only when the member returns it. This proves mailbox control without a shielded signature standard.
 - Hashed secrets. Session tokens and invite codes are stored as SHA-256 hashes. The CLI will keep the raw token in a mode 0600 file.
 - ACLs. Reads require read permission on every ancestor. Writes require write permission on the parent and the target. Reads of missing and forbidden paths return the same error.
-- Audit. The database has an audit table, and filesystem and admin actions are intended to write to it. The table exists in this tree. The write calls land with the filesystem and admin phases.
+- Audit. The database has an audit table, and every filesystem mutation writes a row to it. Admin CLI actions do not write audit rows yet.
 - Trusted coordinator. The coordinator is trusted with all content. There is no end-to-end encryption between users.
 
 See `docs/threat-model.md` for the full threat list and the non-goals.
@@ -176,7 +228,7 @@ The live testnet test is ignored by default. Set `ZATBOARD_CLIENT_CONFIG` and `Z
 ## Documentation
 
 - `docs/plan.md`: scope, phases, effort, and risks.
-- `docs/decisions.md`: D1 to D11.
+- `docs/decisions.md`: D1 to D12.
 - `docs/protocol.md`: envelope, body, commands, and paging.
 - `docs/engineering.md`: comments, tests, and workflow rules.
 - `docs/run-a-board.md`: install, operate, back up, upgrade, and recover.

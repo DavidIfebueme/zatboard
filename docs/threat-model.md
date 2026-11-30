@@ -55,8 +55,8 @@ The coordinator reads every memo addressed to it by design. There is no end-to-e
 | Invite guessing or theft | Attacker guesses or steals an invite code | 50-bit code, stored as a hash, single use, 7-day default expiry, revocable, bound to the first reply address that redeems it | Shipped |
 | Spam | Attacker floods the board address with memos | Invite-only registration, envelope and base64 filter, no reply to unknown tokens, daily challenge budget, hourly command limit, failed-attempt lockout | Partial |
 | Denial of wallet | Attacker forces many paid replies | No reply to unknown tokens, daily challenge budget, hourly command limit, balance floor and monthly ceiling | Partial |
-| ACL bypass | Member reads or writes outside a grant | Read requires read on every ancestor. Write requires write on the parent and the target. Reads of missing and forbidden paths share one error | Planned |
-| Path traversal | Member sends `..`, empty names, or deep paths | Component parser rejects `.`, `..`, NUL, empty names, depth over 6, names over 32 bytes, paths over 96 bytes | Planned |
+| ACL bypass | Member reads or writes outside a grant | Read requires read on every ancestor. Write requires write on the parent and the target. Reads of missing and forbidden paths share one error | Shipped |
+| Path traversal | Member sends `..`, empty names, or deep paths | Component parser rejects `.`, `..`, NUL, empty names, depth over 6, names over 32 bytes, paths over 96 bytes | Shipped |
 | Token theft | Attacker copies a session file or token | 128-bit random token, SHA-256 at rest, mode 0600 file, 30-day expiry, revocation, logout | Partial |
 | Coordinator compromise | Attacker gets the host or database | File modes, dedicated user, hardened unit, encrypted backups, small balance, no end-to-end claim | Partial |
 | Reorg | A confirmed memo disappears or moves | Finality depth, block hash continuity check, rescan window, idempotent commands | Shipped |
@@ -115,7 +115,7 @@ The design uses an ancestor-checked ACL. A read requires read permission on the 
 
 A read of a missing path and a read of a forbidden path return the same not-found error, so a member cannot probe for existence through reads.
 
-Status: planned. The filesystem phase adds the nodes, ACL, and checks. Until it lands, the coordinator does not serve file commands.
+Status: shipped. The coordinator serves the filesystem commands through the ancestor ACL.
 
 ### Path traversal
 
@@ -125,7 +125,7 @@ The path parser splits on `/`, rejects empty components, `.`, `..`, and NUL, and
 - 6 levels.
 - 32 bytes per name.
 
-Status: planned with the filesystem phase. The limits are fixed in `docs/protocol.md`.
+Status: shipped. The limits match `docs/protocol.md`.
 
 ### Token theft
 

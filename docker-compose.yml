@@ -6,7 +6,8 @@ services:
       context: .
     image: ghcr.io/davidifebueme/zatboard:latest
     profiles: ["public-indexer"]
-    command: ["sh", "-c", "while true; do zatboard-coordinator poll --config /etc/zatboard/coordinator.conf; sleep 30; done"]
+    entrypoint: ["/bin/sh", "-c"]
+    command: ["while true; do zatboard-coordinator poll --config /etc/zatboard/coordinator.conf; sleep 30; done"]
     restart: unless-stopped
     user: "${ZATBOARD_UID:-10001}:${ZATBOARD_GID:-10001}"
     read_only: true
@@ -31,7 +32,8 @@ services:
       context: .
     image: ghcr.io/davidifebueme/zatboard:latest
     profiles: ["self-hosted"]
-    command: ["sh", "-c", "while true; do zatboard-coordinator poll --config /etc/zatboard/coordinator.conf; sleep 30; done"]
+    entrypoint: ["/bin/sh", "-c"]
+    command: ["while true; do zatboard-coordinator poll --config /etc/zatboard/coordinator.conf; sleep 30; done"]
     restart: unless-stopped
     user: "${ZATBOARD_UID:-10001}:${ZATBOARD_GID:-10001}"
     read_only: true
@@ -60,7 +62,7 @@ services:
     command: ["zebrad", "-c", "/etc/zebra/zebrad.toml", "start"]
     restart: unless-stopped
     volumes:
-      - zebra-state:/var/lib/zebra
+      - zebra-state:/home/zebra/.cache/zebra
       - ./docker/zebra.toml:/etc/zebra/zebrad.toml:ro
 
 volumes:

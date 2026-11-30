@@ -80,6 +80,13 @@ impl Identity {
             .store
             .consume_challenge(hash_bytes(&challenge), now)?
             .ok_or(IdentityError::InvalidChallenge)?;
+        let user = self
+            .store
+            .user_by_id(user_id)?
+            .ok_or(IdentityError::Unauthorized)?;
+        if user.banned_at.is_some() {
+            return Err(IdentityError::Unauthorized);
+        }
         self.store.activate_user(user_id)?;
         let token = random_bytes::<16>();
         self.store
@@ -92,6 +99,9 @@ impl Identity {
             .store
             .user_by_reply(&reply_ua)?
             .ok_or(IdentityError::UnknownUser)?;
+        if user.banned_at.is_some() {
+            return Err(IdentityError::UnknownUser);
+        }
         self.issue_challenge(user.id, now)
     }
 
@@ -347,6 +357,34 @@ mod tests {
             identity.verify_token(fresh.token, 2_003),
             Err(IdentityError::Unauthorized)
         ));
+    }
+
+    #[test]
+    fn refuses_challenges_and_sessions_for_banned_users() {
+        let (_dir, identity) = identity();
+        let invite = identity.issue_invite(None, INVITE_TTL_DAYS, 1_000).unwrap();
+        let registration = register(&identity, &invite, "alice", 1_000);
+        identity
+            .store
+            .set_banned(registration.user_id, true, 1_100)
+            .unwrap();
+
+        assert!(matches!(
+            identity.auth_request("u1alice".to_string(), 1_200),
+            Err(IdentityError::UnknownUser)
+        ));
+        assert!(matches!(
+            identity.authenticate(registration.challenge, 1_201),
+            Err(IdentityError::Unauthorized)
+        ));
+
+        identity
+            .store
+            .set_banned(registration.user_id, false, 1_300)
+            .unwrap();
+        let relogin = identity.auth_request("u1alice".to_string(), 1_400).unwrap();
+        let session = identity.authenticate(relogin.challenge, 1_401).unwrap();
+        assert!(identity.verify_token(session.token, 1_402).is_ok());
     }
 
     #[test]

@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+### Added
+- Filesystem and chat commands with ancestor ACLs and an audit trail.
+- Admin commands for invite listing, user listing, user bans, and unbans.
+
 ### Changed
 - Rewrite the project for v0.2. The 0.1.0 client and coordinator are removed and the 0.1.0 release is unsupported.
 - Replace the JSON message path with a framed binary envelope carried in a 512-byte memo.

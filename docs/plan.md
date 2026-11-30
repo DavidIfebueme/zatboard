@@ -138,13 +138,13 @@ Registration:
 3. Coordinator validates that the UA parses and has a shielded receiver, checks the invite hash and expiry, and marks the invite used in the same transaction that creates the pending user. It stores `SHA256(challenge)` and sends `Response::Challenge` to the reply UA. Ten-minute expiry.
 4. User sends `Auth { challenge }`.
 5. Coordinator verifies the hash, marks the user active, creates a 16-byte token, stores `SHA256(token)`, and sends `Response::Token` to the reply UA. Thirty-day expiry.
-6. User stores the token in `~/.zatboard/session` with mode 0600.
+6. User stores the token in `~/.zatboard/boards/<name>.conf` with mode 0600.
 
 Invite rules: one code, one user. A failed redemption does not burn the code. Three failed attempts from the same UA block it for an hour. The admin CLI can list, create, and revoke codes. There is no public registration path and no proof of work.
 
 Re-login: `AuthRequest { reply UA }` looks up the user and issues a fresh challenge. It is how a user recovers from an expired or revoked token or a lost session file. Unknown reply addresses get no challenge, to avoid paying for them.
 
-Every command carries the token. The coordinator hashes it, checks expiry and revocation, and maps it to a user. Unknown tokens get no reply (logged and rate-limited) because replying to random tokens is a denial-of-wallet vector. Expired or revoked tokens that map to a known user get one `Err(EAUTH)` reply per hour. The CLI prints a timeout hint that names `zatboard login`.
+Every command carries the token. The coordinator hashes it, checks expiry and revocation, and maps it to a user. Unknown tokens get no reply because replying to random tokens is a denial-of-wallet vector. Expired or revoked tokens also get no reply, because mapping them to a user needs a token index that outlives the session. The per-hour `Err(EAUTH)` reply is deferred. The CLI prints a timeout hint that names `zatboard login`.
 
 Page fetches carry the original request id and page number. The coordinator serves a page only if the token maps to the same user that owns the original request. The client dedupes pages by `(request_id, page)`.
 
@@ -208,21 +208,7 @@ Phase 1 starts with a spike: one text envelope sent and received through zingoli
 
 A board is a coordinator wallet plus its database. The board's identity is the coordinator's unified address. There is no global registry and no shared backend. Each coordinator runs an independent instance with its own wallet, database, invite list, and admin.
 
-The CLI keeps a list of boards in `~/.zatboard/boards.json`, mode 0600:
-
-```json
-[
-  {
-    "name": "ZatBoard",
-    "address": "u1...",
-    "reply": "u1...",
-    "token": "base64url",
-    "protocol": 1
-  }
-]
-```
-
-Commands take `--board <name>` or use the active board. The same user address can join several boards, each with its own token. Tokens are never shared between boards.
+The CLI keeps one file per board in `~/.zatboard/boards/<name>.conf`, mode 0600, with the board address, reply address, token, and protocol version. Commands take `--board <name>` or use the active board. The same user address can join several boards, each with its own token. Tokens are never shared between boards.
 
 One board per coordinator wallet in v1.0. A person who wants two boards runs two instances with separate wallets and databases. This keeps keys and content isolated and avoids a board id in every memo. A future version can add a board id for multi-tenant hosting.
 

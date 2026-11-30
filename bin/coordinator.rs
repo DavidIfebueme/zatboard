@@ -32,8 +32,10 @@ async fn run() -> Result<(), String> {
         "sync" => sync(&args[1..]).await,
         "seed" => seed(&args[1..]).await,
         "transfer" => transfer(&args[1..]).await,
+        "doctor" => doctor(&args[1..]).await,
         "poll" => poll(&args[1..]).await,
         "invite" => invite(&args[1..]),
+        "user" => user(&args[1..]),
         "admin" => admin(&args[1..]),
         "help" | "--help" | "-h" => {
             usage();
@@ -147,6 +149,38 @@ async fn seed(args: &[String]) -> Result<(), String> {
     Ok(())
 }
 
+async fn doctor(args: &[String]) -> Result<(), String> {
+    let flags = flags(args, &["--config"])?;
+    let config = load_config(&flags)?;
+    println!("config=ok");
+    let transport = ZingolibTransport::open(&config.data_dir, &config.indexer, config.chain)
+        .await
+        .map_err(|error| error.to_string())?;
+    println!("wallet=ok");
+    if let Some(protocol) = transport.indexer_protocol() {
+        println!("indexer_protocol={protocol}");
+    }
+    transport.sync().await.map_err(|error| error.to_string())?;
+    let height = transport
+        .synced_height()
+        .await
+        .map_err(|error| error.to_string())?;
+    println!("synced_height={height}");
+    let balance = transport
+        .balance_zat()
+        .await
+        .map_err(|error| error.to_string())?;
+    println!("shielded_balance_zat={balance}");
+    let store =
+        Store::open(&config.data_dir.join("zatboard.db")).map_err(|error| error.to_string())?;
+    let integrity = store.integrity_check().map_err(|error| error.to_string())?;
+    if integrity != "ok" {
+        return Err(format!("database integrity check failed: {integrity}"));
+    }
+    println!("database_integrity=ok");
+    Ok(())
+}
+
 async fn poll(args: &[String]) -> Result<(), String> {
     let flags = flags(args, &["--config"])?;
     let config = load_config(&flags)?;
@@ -218,8 +252,9 @@ async fn poll(args: &[String]) -> Result<(), String> {
 fn invite(args: &[String]) -> Result<(), String> {
     match args.first().map(String::as_str) {
         Some("create") => invite_create(&args[1..]),
+        Some("list") => invite_list(&args[1..]),
         Some("revoke") => invite_revoke(&args[1..]),
-        _ => Err("usage: zatboard-coordinator invite create|revoke".to_string()),
+        _ => Err("usage: zatboard-coordinator invite create|list|revoke".to_string()),
     }
 }
 
@@ -240,6 +275,35 @@ fn invite_create(args: &[String]) -> Result<(), String> {
         .map_err(|error| error.to_string())?;
     println!("invite={code}");
     Ok(())
+}
+
+fn invite_list(args: &[String]) -> Result<(), String> {
+    let flags = flags(args, &["--config"])?;
+    let now = now_seconds();
+    for invite in open_store(&flags)?
+        .invites()
+        .map_err(|error| error.to_string())?
+    {
+        println!(
+            "created_at={} expires_at={} status={}",
+            invite.created_at,
+            invite.expires_at,
+            invite_status(&invite, now)
+        );
+    }
+    Ok(())
+}
+
+fn invite_status(invite: &zatboard::store::Invite, now: i64) -> &'static str {
+    if invite.revoked_at.is_some() {
+        "revoked"
+    } else if invite.used_at.is_some() {
+        "used"
+    } else if invite.expires_at <= now {
+        "expired"
+    } else {
+        "active"
+    }
 }
 
 fn invite_revoke(args: &[String]) -> Result<(), String> {
@@ -286,6 +350,69 @@ fn admin_init_command(args: &[String]) -> Result<(), String> {
     Ok(())
 }
 
+fn user(args: &[String]) -> Result<(), String> {
+    match args.first().map(String::as_str) {
+        Some("list") => user_list(&args[1..]),
+        Some("ban") => user_set_banned(&args[1..], true),
+        Some("unban") => user_set_banned(&args[1..], false),
+        _ => Err("usage: zatboard-coordinator user list|ban|unban".to_string()),
+    }
+}
+
+fn user_list(args: &[String]) -> Result<(), String> {
+    let flags = flags(args, &["--config"])?;
+    for user in open_store(&flags)?
+        .users()
+        .map_err(|error| error.to_string())?
+    {
+        let status = if user.banned_at.is_some() {
+            "banned"
+        } else {
+            user.status.as_str()
+        };
+        println!(
+            "id={} name={} admin={} status={status}",
+            user.id, user.display_name, user.is_admin
+        );
+    }
+    Ok(())
+}
+
+fn user_set_banned(args: &[String], banned: bool) -> Result<(), String> {
+    let (target, rest) = args
+        .split_first()
+        .ok_or_else(|| "missing user id or name".to_string())?;
+    if target.starts_with("--") {
+        return Err("missing user id or name".to_string());
+    }
+    let flags = flags(rest, &["--config"])?;
+    let store = open_store(&flags)?;
+    let user = find_user(&store, target)?;
+    if !store
+        .set_banned(user.id, banned, now_seconds())
+        .map_err(|error| error.to_string())?
+    {
+        return Err(format!("user not found: {target}"));
+    }
+    println!("id={} name={} banned={banned}", user.id, user.display_name);
+    Ok(())
+}
+
+fn find_user(store: &Store, target: &str) -> Result<zatboard::store::User, String> {
+    let user = match target.parse::<i64>() {
+        Ok(id) => match store.user_by_id(id).map_err(|error| error.to_string())? {
+            Some(user) => Some(user),
+            None => store
+                .user_by_name(target)
+                .map_err(|error| error.to_string())?,
+        },
+        Err(_) => store
+            .user_by_name(target)
+            .map_err(|error| error.to_string())?,
+    };
+    user.ok_or_else(|| format!("user not found: {target}"))
+}
+
 fn open_store(flags: &BTreeMap<String, String>) -> Result<Store, String> {
     let config = load_config(flags)?;
     Store::open(&config.data_dir.join("zatboard.db")).map_err(|error| error.to_string())
@@ -299,16 +426,58 @@ fn now_seconds() -> i64 {
 }
 
 async fn transfer(args: &[String]) -> Result<(), String> {
-    let flags = flags(args, &["--to", "--zats", "--config"])?;
+    let (yes, args) = switch(args, "--yes");
+    let flags = flags(&args, &["--to", "--zats", "--config"])?;
     let (to, zats) = transfer_args(&flags)?;
     let (_, mut wallet) = open_wallet(&flags).await?;
     wallet.sync().await.map_err(|error| error.to_string())?;
+    let balance = wallet
+        .shielded_balance_zat()
+        .await
+        .map_err(|error| error.to_string())?;
+    println!("recipient={to}");
+    println!("amount_zats={zats}");
+    println!("balance_zats={balance}");
+    if !yes {
+        confirm_transfer()?;
+    }
     let txid = wallet
         .send_shielded(&to, zats)
         .await
         .map_err(|error| error.to_string())?;
     println!("txid={txid}");
     Ok(())
+}
+
+fn switch(args: &[String], name: &str) -> (bool, Vec<String>) {
+    let mut present = false;
+    let mut rest = Vec::new();
+    for arg in args {
+        if arg == name {
+            present = true;
+        } else {
+            rest.push(arg.clone());
+        }
+    }
+    (present, rest)
+}
+
+fn confirm_transfer() -> Result<(), String> {
+    use std::io::{BufRead, Write};
+    print!("type yes to send: ");
+    std::io::stdout()
+        .flush()
+        .map_err(|error| format!("failed to write prompt: {error}"))?;
+    let mut input = String::new();
+    std::io::stdin()
+        .lock()
+        .read_line(&mut input)
+        .map_err(|error| format!("failed to read confirmation: {error}"))?;
+    if input.trim().eq_ignore_ascii_case("yes") {
+        Ok(())
+    } else {
+        Err("transfer cancelled; pass --yes to confirm".to_string())
+    }
 }
 
 fn transfer_args(flags: &BTreeMap<String, String>) -> Result<(ZcashAddress, u64), String> {
@@ -392,10 +561,15 @@ fn usage() {
     println!("  zatboard-coordinator balance [--config FILE]");
     println!("  zatboard-coordinator sync [--config FILE]");
     println!("  zatboard-coordinator seed [--config FILE]");
-    println!("  zatboard-coordinator transfer --to ADDRESS --zats N [--config FILE]");
+    println!("  zatboard-coordinator transfer --to ADDRESS --zats N [--yes] [--config FILE]");
+    println!("  zatboard-coordinator doctor [--config FILE]");
     println!("  zatboard-coordinator poll [--config FILE]");
     println!("  zatboard-coordinator invite create [--ttl-days N] [--config FILE]");
+    println!("  zatboard-coordinator invite list [--config FILE]");
     println!("  zatboard-coordinator invite revoke CODE [--config FILE]");
+    println!("  zatboard-coordinator user list [--config FILE]");
+    println!("  zatboard-coordinator user ban ID|NAME [--config FILE]");
+    println!("  zatboard-coordinator user unban ID|NAME [--config FILE]");
     println!("  zatboard-coordinator admin init --reply UA --name NAME [--config FILE]");
 }
 

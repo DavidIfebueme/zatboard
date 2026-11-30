@@ -8,11 +8,24 @@ You need:
 
 - A Linux host with 2 vCPU, 4 GB of RAM, and 40 GB of disk for the light profile.
 - Rust 1.98.1, or a release binary built with it.
+- `sqlite3` for the backup and health checks.
 - A testnet wallet address you control for the admin. This is a separate wallet from the board wallet.
 - A way to receive testnet TAZ from a faucet.
 - An indexer. Use a public endpoint, or self-host Zebra 7.
 
 The light profile runs zingolib and talks to a public indexer. A self-hosted Zebra 7 needs 4 cores, 16 GB of RAM, and 10 to 30 GB of testnet disk. Mainnet Zebra needs about 300 GB.
+
+## Install a release
+
+Download `zatboard-coordinator-v0.2.0-linux-x86_64.tar.gz` and its `.sha256` from https://github.com/DavidIfebueme/zatboard/releases/tag/v0.2.0. Check the checksum and install the binary.
+
+```sh
+sha256sum --check zatboard-coordinator-v0.2.0-linux-x86_64.tar.gz.sha256
+tar -xzf zatboard-coordinator-v0.2.0-linux-x86_64.tar.gz
+sudo install -m 0755 zatboard-coordinator /usr/local/bin/zatboard-coordinator
+```
+
+The Docker section below runs the published image without a source checkout.
 
 ## Install from source
 
@@ -31,7 +44,7 @@ sudo install -d -o zatboard -g zatboard -m 0700 /etc/zatboard
 sudo install -m 0755 target/release/zatboard-coordinator /usr/local/bin/zatboard-coordinator
 ```
 
-`cargo install --path . --locked` also works. The v0.2 rewrite is not on crates.io. The 0.1.0 crate does not work.
+`cargo install --path . --locked` also works from the checkout. `cargo install zatboard --version 0.2.0 --locked` works after the release tag publishes the crate. The 0.1.0 crate does not work.
 
 ## Initialize the coordinator
 
@@ -133,7 +146,28 @@ Run Zebra 7 and lightwalletd 0.6.1 or later. Configure lightwalletd with Zebra's
 
 ### Docker
 
-The repository includes a compose file with two profiles. The public profile uses a public indexer. The self-hosted profile starts Zebra 7 and a coordinator that talks to it.
+The published image runs without the repository. Create a data directory and a config directory, then initialize and start the coordinator:
+
+```sh
+mkdir -p zatboard-data zatboard-config
+docker run --rm -u "$(id -u):$(id -g)" -e HOME=/var/lib/zatboard \
+  -v "$PWD/zatboard-data:/var/lib/zatboard" \
+  -v "$PWD/zatboard-config:/etc/zatboard" \
+  ghcr.io/davidifebueme/zatboard:0.2.0 \
+  init --data-dir /var/lib/zatboard \
+  --config /etc/zatboard/coordinator.conf \
+  --indexer https://testnet.zec.rocks:443 \
+  --chain testnet
+
+docker run -d --name zatboard-coordinator --restart unless-stopped \
+  -u "$(id -u):$(id -g)" -e HOME=/var/lib/zatboard \
+  -v "$PWD/zatboard-data:/var/lib/zatboard" \
+  -v "$PWD/zatboard-config:/etc/zatboard" \
+  --entrypoint sh ghcr.io/davidifebueme/zatboard:0.2.0 \
+  -c "while true; do zatboard-coordinator poll --config /etc/zatboard/coordinator.conf; sleep 30; done"
+```
+
+The repository also includes a compose file with two profiles. The public profile uses a public indexer. The self-hosted profile starts Zebra 7 and a coordinator that talks to it.
 
 Create separate config and data directories for each profile:
 
@@ -218,7 +252,7 @@ sudo -u zatboard env HOME=/var/lib/zatboard \
 
 The output is `invite=CODE`. Send the code and the board address to the new member out of band. The invite is single-use and stored only as a hash. `invite revoke CODE` cancels an unused code.
 
-`invite list`, `user list`, and `user ban` are planned admin commands and are not in this tree.
+`invite list` shows each invite's creation time, expiry, and state. It never prints a code, because the database stores only the hash. `user list` shows each user's id, name, admin flag, and status. `user ban ID|NAME` sets the ban, revokes every session for that user, and `user unban ID|NAME` clears the ban. A banned user must log in again after an unban, and existing sessions stay revoked.
 
 ## Run the coordinator
 
@@ -287,12 +321,13 @@ Under systemd, the timer starts a new service run 30 seconds after the previous 
 There is no `/health` endpoint yet. Use these checks:
 
 ```sh
+zatboard-coordinator doctor --config /etc/zatboard/coordinator.conf
 zatboard-coordinator address --config /etc/zatboard/coordinator.conf
 zatboard-coordinator balance --config /etc/zatboard/coordinator.conf
 systemctl status zatboard-coordinator.timer
 ```
 
-`address` opens the wallet offline. It proves the data directory and wallet file are readable. `balance` needs the indexer and proves sync works. A balance that stops changing while the chain moves means the indexer is stale or down.
+`doctor` loads the config, opens the wallet, syncs, prints the indexer protocol version, the synced height, and the shielded balance, then runs a SQLite integrity check. It exits non-zero when a check fails. `address` opens the wallet offline. It proves the data directory and wallet file are readable. `balance` needs the indexer and proves sync works. A balance that stops changing while the chain moves means the indexer is stale or down.
 
 Check the database is not stuck:
 
@@ -437,7 +472,7 @@ zatboard login
 
 The CLI sends an auth request with the member's reply address. The coordinator issues a fresh challenge to that address. The member returns it and gets a new 30 day token. Existing sessions stay valid until they expire or are revoked. This command is the Phase 5 surface.
 
-If the member lost the reply wallet, the address cannot answer the challenge. The admin has to issue a new invite for a new address. Banning the old identity is planned and not in this tree. Do not edit the database by hand while the coordinator runs.
+If the member lost the reply wallet, the address cannot answer the challenge. The admin has to issue a new invite for a new address and run `user ban ID|NAME` on the old identity. Do not edit the database by hand while the coordinator runs.
 
 ### Lost coordinator wallet
 
@@ -470,7 +505,7 @@ A relative `data_dir` resolves against the directory that holds the config file.
 | `indexer reports lightwallet protocol ...` | Server is older than 0.5.0 | Upgrade the indexer or use another |
 | `failed to read config` | Wrong path or permissions | `ls -l /etc/zatboard/coordinator.conf` |
 | `unknown key` | Typo or TOML syntax | Compare with `coordinator.conf.example` |
-| `missing --to` | Transfer called without a recipient | `transfer --to ADDRESS --zats N` |
+| `missing --to` | Transfer called without a recipient | `transfer --to ADDRESS --zats N [--yes]` |
 | `invalid recipient` | Transparent or TEX address | Use a shielded UA |
 | Members time out | Balance empty or indexer down | `balance`, then indexer |
 | Cursor does not move | Poll failing or no confirmations | `journalctl`, `balance` |
