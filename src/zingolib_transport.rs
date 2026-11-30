@@ -1,5 +1,6 @@
 use std::collections::HashMap;
 use std::path::Path;
+use std::time::Duration;
 
 use async_trait::async_trait;
 use http::Uri;
@@ -19,6 +20,8 @@ use zip32::AccountId;
 
 use crate::transport::{InboundMemo, MemoTransport, TransportError, TxId};
 use crate::wallet::secure_wallet;
+
+const SYNC_TIMEOUT: Duration = Duration::from_secs(300);
 
 struct ChainView {
     indexer: GrpcIndexer,
@@ -152,9 +155,9 @@ impl MemoTransport for ZingolibTransport {
 
     async fn sync(&self) -> Result<(), TransportError> {
         let mut client = self.client.lock().await;
-        let result = client
-            .sync_to_tip_and_await()
+        let result = tokio::time::timeout(SYNC_TIMEOUT, client.sync_to_tip_and_await())
             .await
+            .map_err(|_| TransportError::Indexer("sync timed out".to_string()))?
             .map_err(|error| TransportError::Indexer(error.to_string()))?;
         client
             .flush()
