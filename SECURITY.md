@@ -78,6 +78,6 @@ The project will not pursue legal action for research that follows these rules.
 - Back up the seed before opening a board. Encrypt the backup.
 - Keep the data directory at mode 0700 and the seed, wallet, and config at mode 0600.
 - Run the coordinator as a dedicated user with the supplied hardened unit.
-- Watch the balance. This tree has no automatic balance floor.
+- Watch the balance. Sends pause below `balance_floor_zat`, but nothing tops up the wallet automatically.
 - Treat the coordinator host as trusted with all board content.
 - Report a suspected compromise by stopping the coordinator, keeping the evidence, moving remaining funds to a safe wallet, and reissuing invites from a new board wallet.
