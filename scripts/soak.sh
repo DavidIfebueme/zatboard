@@ -201,7 +201,7 @@ coordinator_loop() {
 start_coordinator() {
     ( coordinator_loop ) &
     COORD_PID=$!
-    log coordinator start ok "pid=$COORD_PID" "-"
+    log coordinator ok "action=start pid=$COORD_PID" "-"
 }
 
 stop_coordinator() {
@@ -210,7 +210,7 @@ stop_coordinator() {
     if kill -0 "$pid" 2>/dev/null; then
         kill -TERM "$pid" 2>/dev/null || true
         wait "$pid" 2>/dev/null || true
-        log coordinator stop ok "pid=$pid" "-"
+        log coordinator ok "action=stop pid=$pid" "-"
     fi
     COORD_PID=
 }
@@ -220,7 +220,7 @@ ensure_coordinator() {
         return 0
     fi
     if [[ -n ${COORD_PID:-} ]]; then
-        log coordinator crashed fail "pid=$COORD_PID" "-"
+        log coordinator fail "action=crash pid=$COORD_PID" "-"
         crashes=$((crashes + 1))
         COORD_PID=
         sleep "$SOAK_CRASH_DELAY"
@@ -230,7 +230,7 @@ ensure_coordinator() {
 
 periodic_restart() {
     local target=/board
-    log coordinator restart ok "scheduled" "-"
+    log coordinator ok "action=restart scheduled=1" "-"
     stop_coordinator
     sleep "$SOAK_CRASH_DELAY"
     start_coordinator
@@ -315,7 +315,7 @@ finish() {
         record_balance client end
         record_balance coordinator end
         END_RECORDED=1
-        log run end ok "elapsed=$(($(date +%s) - START_EPOCH)) failures=$failures" "-"
+        log run ok "phase=end elapsed=$(($(date +%s) - START_EPOCH)) failures=$failures" "-"
     fi
     poll_errors=$(count_poll_errors)
     poll_retries=$(count_poll_retries)
@@ -437,7 +437,7 @@ COORD_END=
 
 trap finish EXIT
 STARTED=1
-log run start ok "board=$SOAK_BOARD hours=$SOAK_HOURS poll_seconds=$SOAK_POLL_SECONDS restart_seconds=$RESTART_SECONDS" "-"
+log run ok "phase=start board=$SOAK_BOARD hours=$SOAK_HOURS poll_seconds=$SOAK_POLL_SECONDS restart_seconds=$RESTART_SECONDS" "-"
 record_balance client start
 record_balance coordinator start
 
@@ -485,9 +485,9 @@ done
 
 stop_coordinator
 if (( END_RECORDED == 0 )); then
-    record_balance client "$CLIENT_BIN" "$CLIENT_CONFIG" end
-    record_balance coordinator "$COORD_BIN" "$COORD_CONFIG" end
+    record_balance client end
+    record_balance coordinator end
     END_RECORDED=1
-    log run end ok "elapsed=$(($(date +%s) - START_EPOCH)) failures=$failures" "-"
+    log run ok "phase=end elapsed=$(($(date +%s) - START_EPOCH)) failures=$failures" "-"
 fi
 exit 0
