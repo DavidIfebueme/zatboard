@@ -5,6 +5,9 @@
 ### Added
 - Batch up to 16 coordinator replies in one shielded transaction, with per-page memos, dead-lettering, and a client pre-scan that avoids duplicate page sends.
 
+### Notes
+- Rolling back to 0.2.0 resends dead outbox pages unless they are marked sent or deleted first.
+
 ## 0.2.0 - 2026-11-30
 
 ### Added

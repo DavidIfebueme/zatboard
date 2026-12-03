@@ -1947,6 +1947,9 @@ mod tests {
         pages: tokio::sync::Mutex<BTreeMap<[u8; 16], Vec<String>>>,
         refuse_pages: bool,
         prefetch: bool,
+        bad_total: bool,
+        duplicate: bool,
+        long: bool,
     }
 
     impl CardServer {
@@ -1956,6 +1959,9 @@ mod tests {
                 pages: tokio::sync::Mutex::new(BTreeMap::new()),
                 refuse_pages: false,
                 prefetch: false,
+                bad_total: false,
+                duplicate: false,
+                long: false,
             }
         }
 
@@ -1969,6 +1975,30 @@ mod tests {
         fn prefetching() -> Self {
             Self {
                 prefetch: true,
+                ..Self::new()
+            }
+        }
+
+        fn mismatched() -> Self {
+            Self {
+                prefetch: true,
+                bad_total: true,
+                ..Self::new()
+            }
+        }
+
+        fn duplicating() -> Self {
+            Self {
+                prefetch: true,
+                duplicate: true,
+                ..Self::new()
+            }
+        }
+
+        fn long() -> Self {
+            Self {
+                prefetch: true,
+                long: true,
                 ..Self::new()
             }
         }
@@ -1989,11 +2019,20 @@ mod tests {
             };
             match command {
                 Command::History { .. } => {
-                    let chunks = vec!["a".repeat(340), "b".repeat(340), "c".to_string()];
+                    let chunks = if self.long {
+                        (0..16)
+                            .map(|page| format!("{page:02}{}", "x".repeat(338)))
+                            .collect::<Vec<_>>()
+                    } else {
+                        vec!["a".repeat(340), "b".repeat(340), "c".to_string()]
+                    };
                     self.pages.lock().await.insert(envelope.id, chunks.clone());
                     if self.prefetch {
                         for page in 1..=chunks.len() as u8 {
                             self.deliver(envelope.id, page, &chunks).await;
+                            if self.duplicate && page == 2 {
+                                self.deliver(envelope.id, page, &chunks).await;
+                            }
                         }
                     } else {
                         self.deliver(envelope.id, 1, &chunks).await;
@@ -2041,7 +2080,10 @@ mod tests {
         }
 
         async fn deliver(&self, id: [u8; 16], page: u8, chunks: &[String]) {
-            let pages = chunks.len() as u8;
+            let mut pages = chunks.len() as u8;
+            if self.bad_total && page == 2 {
+                pages += 1;
+            }
             let body = Body::Response(Response::Ok {
                 data: chunks[page as usize - 1].clone(),
             })
@@ -2168,6 +2210,90 @@ mod tests {
             panic!("expected ok response");
         };
         assert_eq!(data, format!("{}{}c", "a".repeat(340), "b".repeat(340)));
+        assert_eq!(server.transport.sent().await.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_page_with_a_mismatched_total_is_rejected() {
+        let server = CardServer::mismatched();
+        let board = BoardConfig {
+            name: "work".to_string(),
+            address: ADDRESS.to_string(),
+            reply: Some(ADDRESS.to_string()),
+            token: Some([7; 16]),
+            protocol: PROTOCOL_VERSION,
+        };
+        let error = tokio::time::timeout(
+            Duration::from_secs(2),
+            execute_command(
+                &server,
+                &board,
+                Command::History {
+                    path: "/board".to_string(),
+                    limit: 5,
+                    before: None,
+                },
+            ),
+        )
+        .await
+        .expect("the client sees the bad total")
+        .unwrap_err();
+        assert!(matches!(error, ClientError::Unexpected(_)));
+    }
+
+    #[tokio::test]
+    async fn a_duplicate_page_memo_is_assembled_once() {
+        let server = CardServer::duplicating();
+        let board = BoardConfig {
+            name: "work".to_string(),
+            address: ADDRESS.to_string(),
+            reply: Some(ADDRESS.to_string()),
+            token: Some([7; 16]),
+            protocol: PROTOCOL_VERSION,
+        };
+        let response = execute_command(
+            &server,
+            &board,
+            Command::History {
+                path: "/board".to_string(),
+                limit: 5,
+                before: None,
+            },
+        )
+        .await
+        .unwrap();
+        let Response::Ok { data } = response else {
+            panic!("expected ok response");
+        };
+        assert_eq!(data, format!("{}{}c", "a".repeat(340), "b".repeat(340)));
+        assert_eq!(server.transport.sent().await.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_sixteen_page_response_assembles_without_fetches() {
+        let server = CardServer::long();
+        let board = BoardConfig {
+            name: "work".to_string(),
+            address: ADDRESS.to_string(),
+            reply: Some(ADDRESS.to_string()),
+            token: Some([7; 16]),
+            protocol: PROTOCOL_VERSION,
+        };
+        let response = execute_command(
+            &server,
+            &board,
+            Command::History {
+                path: "/board".to_string(),
+                limit: 5,
+                before: None,
+            },
+        )
+        .await
+        .unwrap();
+        let Response::Ok { data } = response else {
+            panic!("expected ok response");
+        };
+        assert_eq!(data.len(), 16 * 340);
         assert_eq!(server.transport.sent().await.len(), 1);
     }
 

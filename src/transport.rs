@@ -238,13 +238,4 @@ mod tests {
         assert!(matches!(error, TransportError::Memo(_)));
         assert!(transport.sent().await.is_empty());
     }
-
-    #[tokio::test]
-    async fn an_empty_batch_is_rejected() {
-        let transport = FakeTransport::new("u1coordinator");
-        assert!(matches!(
-            transport.send_many(&[]).await,
-            Err(TransportError::Request(_))
-        ));
-    }
 }

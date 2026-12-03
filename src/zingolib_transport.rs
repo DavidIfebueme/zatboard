@@ -263,7 +263,12 @@ impl MemoTransport for ZingolibTransport {
             .quick_send_reported(request, AccountId::ZERO, true)
             .await
             .map_err(|error| TransportError::Ambiguous(format!("{error:?}")))?;
-        if reports.len() != 1 {
+        if reports.is_empty() {
+            return Err(TransportError::Ambiguous(
+                "broadcast returned no report".to_string(),
+            ));
+        }
+        if reports.len() > 1 {
             let txids = reports
                 .iter()
                 .map(|report| report.txid.to_string())

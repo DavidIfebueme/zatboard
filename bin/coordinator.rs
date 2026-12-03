@@ -258,8 +258,8 @@ async fn poll(args: &[String]) -> Result<(), String> {
         eprintln!("outbox dead pages: {}", report.dead);
     }
     println!(
-        "outbox_sent={} outbox_batches={}",
-        report.sent, report.batches
+        "outbox_sent={} outbox_batches={} outbox_dead={}",
+        report.sent, report.batches, report.dead
     );
     Ok(())
 }

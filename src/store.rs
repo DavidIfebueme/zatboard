@@ -647,7 +647,7 @@ impl Store {
                 .map_err(|error| StoreError::Write(error.to_string()))?;
             transaction
                 .execute(
-                    "UPDATE outbox SET status = 'sent', sent_at = ?2
+                    "UPDATE outbox SET status = 'sent', sent_at = ?2, dead_at = NULL
                      WHERE user_id = ?1 AND status = 'queued'",
                     params![user_id, now],
                 )
@@ -981,6 +981,15 @@ impl Store {
         values.push(&dead_at);
         connection
             .execute(&sql, values.as_slice())
+            .map_err(|error| StoreError::Write(error.to_string()))?;
+        Ok(())
+    }
+
+    #[cfg(test)]
+    pub fn clear_outbox_backoff(&self) -> Result<(), StoreError> {
+        let connection = self.lock()?;
+        connection
+            .execute("UPDATE outbox SET next_attempt_at = 0", [])
             .map_err(|error| StoreError::Write(error.to_string()))?;
         Ok(())
     }
