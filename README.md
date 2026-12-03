@@ -19,7 +19,7 @@ ZatBoard is a filesystem-style bulletin board and chat that runs over Zcash shie
 
 ## Status
 
-v0.2.0 is released for testnet. Mainnet waits for a 72-hour soak on a host that stays up.
+v0.3.0 is released for testnet. Mainnet waits for a 72-hour soak on a host that stays up.
 
 The coordinator in this tree ships wallet bootstrap, indexer checks, invite creation, listing, and revocation, user listing, banning, and unbanning, register, auth, logout, whoami, ingest, `poll`, `doctor`, `transfer` with a confirmation gate, the filesystem commands (`mkdir`, `write`, `ls`, `cat`, `rm`, `chmod`, `grant`, `revoke`), and `admin init`. The user CLI ships `init`, `join`, `login`, `logout`, `boards add|list|use`, `status`, the filesystem and chat commands, and `whoami`.
 
@@ -29,7 +29,7 @@ Known gaps after 0.2.0:
 - Structured logs. Output is plain lines on stdout and stderr.
 - A monthly fee ceiling in the config and the send path.
 - Fee accounting per reply.
-- A 72-hour testnet soak on a host that stays up.
+- A 16-page batch timing and a 72-hour testnet soak on a host that stays up.
 
 No Phase 6 admin command is missing after this tree: `invite list`, `user list`, `user ban`, and `user unban` ship here.
 
