@@ -4,10 +4,11 @@
 
 | Version | Supported |
 | --- | --- |
-| 0.2.x | Yes, on testnet |
+| 0.3.x | Yes, on testnet |
+| 0.2.x | No |
 | 0.1.x | No |
 
-The v0.2 rewrite is not on mainnet. Mainnet support starts only after the Phase 7 soak and the release that follows it.
+The v0.3 release is not on mainnet. Mainnet support starts only after the Phase 7 soak and the release that follows it.
 
 ## Reporting a vulnerability
 
