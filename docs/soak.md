@@ -175,3 +175,18 @@ zatboard rm --board demo --path /board/soak-<run>
 ```
 
 Leave the wallets funded if the next run uses the same board.
+
+## Batch reply smoke
+
+Date: 2026-12-03. Network: testnet, indexer `https://testnet.zec.rocks:443`.
+
+A two-output zero-value batch with distinct memos from the funded client wallet:
+
+```text
+txid    487ed8974ac8485bcfc812c46038669b77fc7115060316a654890488ecd0521e
+height  4691257
+fee_zat 15000
+memos   batch-memo-a (self), batch-memo-b (coordinator)
+```
+
+The sender wallet shows both outgoing memos. The coordinator wallet received `batch-memo-b` at height 4691257. One transaction carried both memos. The fee matches the ZIP 317 formula for three actions at 5,000 zats each.

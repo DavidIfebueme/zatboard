@@ -178,6 +178,11 @@ async fn doctor(args: &[String]) -> Result<(), String> {
         return Err(format!("database integrity check failed: {integrity}"));
     }
     println!("database_integrity=ok");
+    let dead = store.dead_outbox().map_err(|error| error.to_string())?;
+    println!("outbox_dead={dead}");
+    if dead > 0 {
+        return Err(format!("outbox has {dead} dead pages"));
+    }
     Ok(())
 }
 
@@ -209,6 +214,7 @@ async fn poll(args: &[String]) -> Result<(), String> {
             failed_attempt_limit: config.failed_attempt_limit,
             lockout_seconds: config.lockout_seconds,
             balance_floor_zat: config.balance_floor_zat,
+            outbox_batch_size: config.outbox_batch_size as usize,
         },
     );
     let memos = ingest.poll().await.map_err(|error| error.to_string())?;
@@ -245,7 +251,16 @@ async fn poll(args: &[String]) -> Result<(), String> {
         }
         println!("outbox_waiting={}", report.pending);
     }
-    println!("outbox_sent={}", report.sent);
+    if report.protocol_warnings > 0 {
+        eprintln!("outbox protocol warnings: {}", report.protocol_warnings);
+    }
+    if report.dead > 0 {
+        eprintln!("outbox dead pages: {}", report.dead);
+    }
+    println!(
+        "outbox_sent={} outbox_batches={} outbox_dead={}",
+        report.sent, report.batches, report.dead
+    );
     Ok(())
 }
 

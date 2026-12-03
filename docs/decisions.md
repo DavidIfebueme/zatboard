@@ -78,6 +78,12 @@ A failed send records an attempt and waits before the next try. The first retry 
 
 The client keeps no response cache across runs. Each command is one request with a fresh id, and the wallet memo history is the durable record. A retry uses a new request.
 
+## D15. Batched replies
+
+The coordinator sends up to 16 outbox pages in one shielded transaction. Each page is a zero-value output with its own memo. `send_many` is atomic: one transaction, one txid, or an error. A post-broadcast local failure returns the txid. An unknown broadcast outcome requeues with backoff and is never individual-retried until it reaches five batch attempts, when it escalates to individual sends like any other transient failure. A multi-transaction proposal is a protocol error; the pages are marked sent with the first txid and the warning is logged. A recipient or memo validation failure is isolated and dead-lettered after five attempts. Wallet and ambiguous failures never dead-letter and stay on a capped one-hour backoff. A dead page is revived by a client page request.
+
+Batching links up to 16 replies in one transaction. The recipients are shielded, so the link reveals only that the coordinator served them together. `outbox_batch_size = 1` disables batching. The batch size is 16 because it equals the page cap and stays far below the transaction and block action limits.
+
 ## D16. Testnet finality default
 
 The testnet default finality depth is 1. The original 10 made a fresh join wait ten blocks before the coordinator would answer, while the client waited only five minutes. Mainnet stays at 6. An operator can raise the testnet value in `coordinator.conf` for a stricter reorg policy. D15 covers the batched-replies decision in the 0.3.0 feature.

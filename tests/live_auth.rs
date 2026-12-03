@@ -200,6 +200,7 @@ async fn registers_authenticates_and_reports_whoami() {
             failed_attempt_limit: 3,
             lockout_seconds: 3600,
             balance_floor_zat: 5_000_000,
+            outbox_batch_size: 16,
         },
     );
 

@@ -111,6 +111,8 @@ CREATE TABLE IF NOT EXISTS outbox (
     next_attempt_at INTEGER NOT NULL DEFAULT 0,
     created_at INTEGER NOT NULL,
     sent_at INTEGER,
+    txid TEXT,
+    dead_at INTEGER,
     UNIQUE (user_id, request_id, page)
 );
 CREATE TABLE IF NOT EXISTS chats (
@@ -643,6 +645,13 @@ impl Store {
                     params![user_id, now],
                 )
                 .map_err(|error| StoreError::Write(error.to_string()))?;
+            transaction
+                .execute(
+                    "UPDATE outbox SET status = 'sent', sent_at = ?2, dead_at = NULL
+                     WHERE user_id = ?1 AND status = 'queued'",
+                    params![user_id, now],
+                )
+                .map_err(|error| StoreError::Write(error.to_string()))?;
         }
         transaction
             .commit()
@@ -858,24 +867,30 @@ impl Store {
         Ok(pages)
     }
 
-    pub fn queued_outbox(&self) -> Result<Vec<OutboxPage>, StoreError> {
+    pub fn queued_outbox_batch(&self, limit: usize) -> Result<Vec<OutboxPage>, StoreError> {
         let connection = self.lock()?;
+        let limit = i64::try_from(limit).unwrap_or(i64::MAX);
         let mut statement = connection
             .prepare(
                 "SELECT id, user_id, request_id, page, pages, attempts, text
                  FROM outbox
-                 WHERE status = 'queued' AND next_attempt_at <= ?1
-                 ORDER BY id",
+                 WHERE status = 'queued' AND next_attempt_at <= ?1 AND dead_at IS NULL
+                 ORDER BY id
+                 LIMIT ?2",
             )
             .map_err(|error| StoreError::Read(error.to_string()))?;
         let rows = statement
-            .query_map([now()], outbox_from_row)
+            .query_map(params![now(), limit], outbox_from_row)
             .map_err(|error| StoreError::Read(error.to_string()))?;
         let mut pages = Vec::new();
         for row in rows {
             pages.push(row.map_err(|error| StoreError::Read(error.to_string()))?);
         }
         Ok(pages)
+    }
+
+    pub fn queued_outbox(&self) -> Result<Vec<OutboxPage>, StoreError> {
+        self.queued_outbox_batch(usize::MAX)
     }
 
     pub fn requeue_page(
@@ -887,7 +902,9 @@ impl Store {
         let connection = self.lock()?;
         let updated = connection
             .execute(
-                "UPDATE outbox SET status = 'queued', sent_at = NULL, next_attempt_at = 0
+                "UPDATE outbox
+                 SET status = 'queued', sent_at = NULL, next_attempt_at = 0,
+                     dead_at = NULL, attempts = 0, txid = NULL
                  WHERE user_id = ?1 AND request_id = ?2 AND page = ?3",
                 params![user_id, request_id.as_slice(), i64::from(page)],
             )
@@ -895,28 +912,84 @@ impl Store {
         Ok(updated == 1)
     }
 
-    pub fn mark_sent(&self, id: i64) -> Result<(), StoreError> {
+    pub fn mark_sent_many(&self, ids: &[i64], txid: &str) -> Result<(), StoreError> {
+        if ids.is_empty() {
+            return Ok(());
+        }
         let connection = self.lock()?;
+        let sql = format!(
+            "UPDATE outbox
+             SET status = 'sent', attempts = attempts + 1, sent_at = ?{}, txid = ?{}
+             WHERE id IN ({})",
+            ids.len() + 1,
+            ids.len() + 2,
+            placeholders(ids.len())
+        );
+        let mut values: Vec<&dyn rusqlite::ToSql> = Vec::with_capacity(ids.len() + 2);
+        for id in ids {
+            values.push(id);
+        }
+        let sent_at = now();
+        let txid = txid.to_string();
+        values.push(&sent_at);
+        values.push(&txid);
         connection
-            .execute(
-                "UPDATE outbox
-                 SET status = 'sent', attempts = attempts + 1, sent_at = ?2
-                 WHERE id = ?1 AND status = 'queued'",
-                params![id, now()],
-            )
+            .execute(&sql, values.as_slice())
             .map_err(|error| StoreError::Write(error.to_string()))?;
         Ok(())
     }
 
-    pub fn record_attempt(&self, id: i64, backoff_seconds: i64) -> Result<(), StoreError> {
+    pub fn record_attempt_many(&self, ids: &[i64], backoff_seconds: i64) -> Result<(), StoreError> {
+        if ids.is_empty() {
+            return Ok(());
+        }
+        let connection = self.lock()?;
+        let next_attempt_at = now() + backoff_seconds;
+        let sql = format!(
+            "UPDATE outbox
+             SET attempts = attempts + 1, next_attempt_at = ?{}
+             WHERE id IN ({})",
+            ids.len() + 1,
+            placeholders(ids.len())
+        );
+        let mut values: Vec<&dyn rusqlite::ToSql> = Vec::with_capacity(ids.len() + 1);
+        for id in ids {
+            values.push(id);
+        }
+        values.push(&next_attempt_at);
+        connection
+            .execute(&sql, values.as_slice())
+            .map_err(|error| StoreError::Write(error.to_string()))?;
+        Ok(())
+    }
+
+    pub fn dead_letter(&self, ids: &[i64]) -> Result<(), StoreError> {
+        if ids.is_empty() {
+            return Ok(());
+        }
+        let connection = self.lock()?;
+        let sql = format!(
+            "UPDATE outbox SET dead_at = ?{} WHERE id IN ({})",
+            ids.len() + 1,
+            placeholders(ids.len())
+        );
+        let mut values: Vec<&dyn rusqlite::ToSql> = Vec::with_capacity(ids.len() + 1);
+        for id in ids {
+            values.push(id);
+        }
+        let dead_at = now();
+        values.push(&dead_at);
+        connection
+            .execute(&sql, values.as_slice())
+            .map_err(|error| StoreError::Write(error.to_string()))?;
+        Ok(())
+    }
+
+    #[cfg(test)]
+    pub fn clear_outbox_backoff(&self) -> Result<(), StoreError> {
         let connection = self.lock()?;
         connection
-            .execute(
-                "UPDATE outbox
-                 SET attempts = attempts + 1, next_attempt_at = ?2
-                 WHERE id = ?1",
-                params![id, now() + backoff_seconds],
-            )
+            .execute("UPDATE outbox SET next_attempt_at = 0", [])
             .map_err(|error| StoreError::Write(error.to_string()))?;
         Ok(())
     }
@@ -925,7 +998,19 @@ impl Store {
         let connection = self.lock()?;
         let count: i64 = connection
             .query_row(
-                "SELECT COUNT(*) FROM outbox WHERE status = 'queued'",
+                "SELECT COUNT(*) FROM outbox WHERE status = 'queued' AND dead_at IS NULL",
+                [],
+                |row| row.get(0),
+            )
+            .map_err(|error| StoreError::Read(error.to_string()))?;
+        Ok(u32::try_from(count).unwrap_or(u32::MAX))
+    }
+
+    pub fn dead_outbox(&self) -> Result<u32, StoreError> {
+        let connection = self.lock()?;
+        let count: i64 = connection
+            .query_row(
+                "SELECT COUNT(*) FROM outbox WHERE dead_at IS NOT NULL",
                 [],
                 |row| row.get(0),
             )
@@ -1330,6 +1415,13 @@ fn user_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<User> {
     })
 }
 
+fn placeholders(count: usize) -> String {
+    (1..=count)
+        .map(|index| format!("?{index}"))
+        .collect::<Vec<_>>()
+        .join(",")
+}
+
 fn outbox_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<OutboxPage> {
     let request_id: Vec<u8> = row.get(2)?;
     let request_id = request_id.as_slice().try_into().map_err(|_| {
@@ -1451,6 +1543,16 @@ fn migrate(connection: &Connection) -> Result<(), StoreError> {
                 "ALTER TABLE outbox ADD COLUMN next_attempt_at INTEGER NOT NULL DEFAULT 0",
                 [],
             )
+            .map_err(|error| StoreError::Migration(error.to_string()))?;
+    }
+    if !outbox.iter().any(|column| column == "txid") {
+        connection
+            .execute("ALTER TABLE outbox ADD COLUMN txid TEXT", [])
+            .map_err(|error| StoreError::Migration(error.to_string()))?;
+    }
+    if !outbox.iter().any(|column| column == "dead_at") {
+        connection
+            .execute("ALTER TABLE outbox ADD COLUMN dead_at INTEGER", [])
             .map_err(|error| StoreError::Migration(error.to_string()))?;
     }
     let chats = table_columns(connection, "chats")?;
@@ -1999,9 +2101,93 @@ mod tests {
         store.queue_pages(user, [1; 16], &pages, 10).unwrap();
         let queued = store.queued_outbox().unwrap();
         assert_eq!(queued.len(), 1);
-        store.record_attempt(queued[0].id, 3600).unwrap();
+        store.record_attempt_many(&[queued[0].id], 3600).unwrap();
         assert!(store.queued_outbox().unwrap().is_empty());
         assert_eq!(store.pending_outbox().unwrap(), 1);
+    }
+
+    #[test]
+    fn a_batch_marks_every_page_sent_with_one_txid() {
+        let (_dir, _path, store) = open();
+        let user = store.create_user("u1alice", "alice", false, 10).unwrap();
+        let pages = [
+            PageText {
+                page: 1,
+                pages: 2,
+                text: "one".to_string(),
+            },
+            PageText {
+                page: 2,
+                pages: 2,
+                text: "two".to_string(),
+            },
+        ];
+        store.queue_pages(user, [2; 16], &pages, 10).unwrap();
+        assert_eq!(store.queued_outbox_batch(1).unwrap().len(), 1);
+        let queued = store.queued_outbox_batch(16).unwrap();
+        assert_eq!(queued.len(), 2);
+        let ids: Vec<i64> = queued.iter().map(|page| page.id).collect();
+        store.mark_sent_many(&ids, "tx-batch").unwrap();
+        assert!(store.queued_outbox().unwrap().is_empty());
+        assert_eq!(store.pending_outbox().unwrap(), 0);
+        let txid: String = store
+            .lock()
+            .unwrap()
+            .query_row("SELECT txid FROM outbox WHERE id = ?1", [ids[0]], |row| {
+                row.get(0)
+            })
+            .unwrap();
+        assert_eq!(txid, "tx-batch");
+    }
+
+    #[test]
+    fn a_dead_page_is_excluded_and_revived_by_a_request() {
+        let (_dir, _path, store) = open();
+        let user = store.create_user("u1alice", "alice", false, 10).unwrap();
+        let pages = [PageText {
+            page: 1,
+            pages: 1,
+            text: "x".to_string(),
+        }];
+        store.queue_pages(user, [3; 16], &pages, 10).unwrap();
+        let queued = store.queued_outbox_batch(16).unwrap();
+        store.dead_letter(&[queued[0].id]).unwrap();
+        assert!(store.queued_outbox().unwrap().is_empty());
+        assert_eq!(store.dead_outbox().unwrap(), 1);
+        assert_eq!(store.pending_outbox().unwrap(), 0);
+        assert!(store.requeue_page(user, [3; 16], 1).unwrap());
+        assert_eq!(store.queued_outbox().unwrap().len(), 1);
+        assert_eq!(store.dead_outbox().unwrap(), 0);
+        assert_eq!(store.pending_outbox().unwrap(), 1);
+    }
+
+    #[test]
+    fn migrates_an_outbox_without_txid_or_dead_at() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("zatboard.db");
+        {
+            let connection = Connection::open(&path).unwrap();
+            connection
+                .execute_batch(
+                    "CREATE TABLE outbox (
+                        id INTEGER PRIMARY KEY AUTOINCREMENT,
+                        user_id INTEGER NOT NULL,
+                        request_id BLOB NOT NULL,
+                        page INTEGER NOT NULL,
+                        pages INTEGER NOT NULL,
+                        text TEXT NOT NULL,
+                        status TEXT NOT NULL CHECK (status IN ('queued', 'sent')),
+                        attempts INTEGER NOT NULL DEFAULT 0,
+                        created_at INTEGER NOT NULL,
+                        sent_at INTEGER,
+                        UNIQUE (user_id, request_id, page)
+                    );",
+                )
+                .unwrap();
+        }
+        let store = Store::open(&path).unwrap();
+        assert!(store.queued_outbox_batch(16).unwrap().is_empty());
+        let _again = Store::open(&path).unwrap();
     }
 
     #[test]

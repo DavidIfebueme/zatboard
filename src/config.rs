@@ -15,6 +15,7 @@ pub struct CoordinatorConfig {
     pub failed_attempt_limit: u32,
     pub lockout_seconds: i64,
     pub balance_floor_zat: u64,
+    pub outbox_batch_size: u32,
 }
 
 impl Default for CoordinatorConfig {
@@ -30,6 +31,7 @@ impl Default for CoordinatorConfig {
             failed_attempt_limit: 3,
             lockout_seconds: 3600,
             balance_floor_zat: 5_000_000,
+            outbox_batch_size: 16,
         }
     }
 }
@@ -88,6 +90,7 @@ impl CoordinatorConfig {
                 }
                 "lockout_seconds" => config.lockout_seconds = parse_positive_i64(key, value)?,
                 "balance_floor_zat" => config.balance_floor_zat = parse_u64(key, value)?,
+                "outbox_batch_size" => config.outbox_batch_size = parse_batch_size(key, value)?,
                 other => return Err(ConfigError::UnknownKey(other.to_string())),
             }
         }
@@ -101,7 +104,7 @@ impl CoordinatorConfig {
         let text = format!(
             "data_dir={}\nindexer={}\nchain={}\nfinality_depth={}\nrescan_depth={}\n\
              daily_challenge_limit={}\nhourly_command_limit={}\nfailed_attempt_limit={}\nlockout_seconds={}\n\
-             balance_floor_zat={}\n",
+             balance_floor_zat={}\noutbox_batch_size={}\n",
             self.data_dir.display(),
             self.indexer,
             self.chain,
@@ -111,7 +114,8 @@ impl CoordinatorConfig {
             self.hourly_command_limit,
             self.failed_attempt_limit,
             self.lockout_seconds,
-            self.balance_floor_zat
+            self.balance_floor_zat,
+            self.outbox_batch_size
         );
         fs::write(path, text).map_err(ConfigError::Write)?;
         secure(path)
@@ -156,6 +160,17 @@ fn parse_positive_i64(key: &str, value: &str) -> Result<i64, ConfigError> {
             value: value.to_string(),
         })?;
     if parsed <= 0 {
+        return Err(ConfigError::InvalidValue {
+            key: key.to_string(),
+            value: value.to_string(),
+        });
+    }
+    Ok(parsed)
+}
+
+fn parse_batch_size(key: &str, value: &str) -> Result<u32, ConfigError> {
+    let parsed = parse_positive_u32(key, value)?;
+    if parsed > 64 {
         return Err(ConfigError::InvalidValue {
             key: key.to_string(),
             value: value.to_string(),
@@ -222,6 +237,7 @@ mod tests {
             failed_attempt_limit: 5,
             lockout_seconds: 900,
             balance_floor_zat: 2_000_000,
+            outbox_batch_size: 8,
         };
         config.save(&path).unwrap();
         assert_eq!(CoordinatorConfig::load(&path).unwrap(), config);
@@ -284,6 +300,26 @@ mod tests {
             ),
             (5, 8, 4, 120)
         );
+    }
+
+    #[test]
+    fn parses_outbox_batch_size_and_defaults() {
+        let absent = CoordinatorConfig::parse("indexer=https://example.test:443\n").unwrap();
+        assert_eq!(absent.outbox_batch_size, 16);
+        let one = CoordinatorConfig::parse("outbox_batch_size=1\n").unwrap();
+        assert_eq!(one.outbox_batch_size, 1);
+        let full = CoordinatorConfig::parse("outbox_batch_size=64\n").unwrap();
+        assert_eq!(full.outbox_batch_size, 64);
+        for bad in [
+            "outbox_batch_size=0\n",
+            "outbox_batch_size=65\n",
+            "outbox_batch_size=ten\n",
+        ] {
+            assert!(matches!(
+                CoordinatorConfig::parse(bad),
+                Err(ConfigError::InvalidValue { .. })
+            ));
+        }
     }
 
     #[test]

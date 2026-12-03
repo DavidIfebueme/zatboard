@@ -494,11 +494,28 @@ daily_challenge_limit=100
 hourly_command_limit=60
 failed_attempt_limit=3
 lockout_seconds=3600
+balance_floor_zat=5000000
+outbox_batch_size=16
 ```
+
+`outbox_batch_size` sets how many reply pages one transaction carries. The default is 16. Set it to 1 to disable batching.
 
 A relative `data_dir` resolves against the directory that holds the config file. Use an absolute path for a service.
 
 ## Troubleshooting
+
+### Dead reply pages
+
+`doctor` fails when the outbox has dead pages. A dead page is a reply the coordinator could not send after five validation failures. The client can revive it by requesting the page again. To set one aside without a client request, mark it sent:
+
+```sh
+sqlite3 /var/lib/zatboard/zatboard.db \
+  "UPDATE outbox SET status = 'sent', sent_at = strftime('%s','now'), dead_at = NULL WHERE id = <id>;"
+```
+
+To drop it instead, run `DELETE FROM outbox WHERE id = <id>;`. Stop the poll loop before editing the database by hand.
+
+
 
 | Symptom | Likely cause | Check |
 | --- | --- | --- |
