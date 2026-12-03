@@ -77,3 +77,7 @@ A failed send records an attempt and waits before the next try. The first retry 
 ## D14. Client response cache
 
 The client keeps no response cache across runs. Each command is one request with a fresh id, and the wallet memo history is the durable record. A retry uses a new request.
+
+## D16. Testnet finality default
+
+The testnet default finality depth is 1. The original 10 made a fresh join wait ten blocks before the coordinator would answer, while the client waited only five minutes. Mainnet stays at 6. An operator can raise the testnet value in `coordinator.conf` for a stricter reorg policy.

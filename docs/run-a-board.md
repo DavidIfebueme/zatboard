@@ -488,7 +488,7 @@ Use `coordinator.conf.example` as the starting point and keep every key on its o
 data_dir=/var/lib/zatboard
 indexer=https://testnet.zec.rocks:443
 chain=testnet
-finality_depth=10
+finality_depth=1
 rescan_depth=20
 daily_challenge_limit=100
 hourly_command_limit=60
