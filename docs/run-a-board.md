@@ -17,11 +17,11 @@ The light profile runs zingolib and talks to a public indexer. A self-hosted Zeb
 
 ## Install a release
 
-Download `zatboard-coordinator-v0.2.0-linux-x86_64.tar.gz` and its `.sha256` from https://github.com/DavidIfebueme/zatboard/releases/tag/v0.2.0. Check the checksum and install the binary.
+Download `zatboard-coordinator-v0.3.0-linux-x86_64.tar.gz` and its `.sha256` from https://github.com/DavidIfebueme/zatboard/releases/tag/v0.3.0. Check the checksum and install the binary.
 
 ```sh
-sha256sum --check zatboard-coordinator-v0.2.0-linux-x86_64.tar.gz.sha256
-tar -xzf zatboard-coordinator-v0.2.0-linux-x86_64.tar.gz
+sha256sum --check zatboard-coordinator-v0.3.0-linux-x86_64.tar.gz.sha256
+tar -xzf zatboard-coordinator-v0.3.0-linux-x86_64.tar.gz
 sudo install -m 0755 zatboard-coordinator /usr/local/bin/zatboard-coordinator
 ```
 
@@ -44,7 +44,7 @@ sudo install -d -o zatboard -g zatboard -m 0700 /etc/zatboard
 sudo install -m 0755 target/release/zatboard-coordinator /usr/local/bin/zatboard-coordinator
 ```
 
-`cargo install --path . --locked` also works from the checkout. `cargo install zatboard --version 0.2.0 --locked` works after the release tag publishes the crate. The 0.1.0 crate does not work.
+`cargo install --path . --locked` also works from the checkout. `cargo install zatboard --version 0.3.0 --locked` works after the release tag publishes the crate. The 0.1.0 crate does not work.
 
 ## Initialize the coordinator
 
@@ -153,7 +153,7 @@ mkdir -p zatboard-data zatboard-config
 docker run --rm -u "$(id -u):$(id -g)" -e HOME=/var/lib/zatboard \
   -v "$PWD/zatboard-data:/var/lib/zatboard" \
   -v "$PWD/zatboard-config:/etc/zatboard" \
-  ghcr.io/davidifebueme/zatboard:0.2.0 \
+  ghcr.io/davidifebueme/zatboard:0.3.0 \
   init --data-dir /var/lib/zatboard \
   --config /etc/zatboard/coordinator.conf \
   --indexer https://testnet.zec.rocks:443 \
@@ -163,7 +163,7 @@ docker run -d --name zatboard-coordinator --restart unless-stopped \
   -u "$(id -u):$(id -g)" -e HOME=/var/lib/zatboard \
   -v "$PWD/zatboard-data:/var/lib/zatboard" \
   -v "$PWD/zatboard-config:/etc/zatboard" \
-  --entrypoint sh ghcr.io/davidifebueme/zatboard:0.2.0 \
+  --entrypoint sh ghcr.io/davidifebueme/zatboard:0.3.0 \
   -c "while true; do zatboard-coordinator poll --config /etc/zatboard/coordinator.conf; sleep 30; done"
 ```
 

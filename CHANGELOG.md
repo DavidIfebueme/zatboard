@@ -1,9 +1,12 @@
 # Changelog
 
-## Unreleased
+## 0.3.0 - 2026-12-03
 
 ### Added
 - Batch up to 16 coordinator replies in one shielded transaction, with per-page memos, dead-lettering, and a client pre-scan that avoids duplicate page sends.
+
+### Fixed
+- Default the testnet finality depth to 1 so a fresh join does not wait ten blocks while the client times out.
 
 ### Notes
 - Rolling back to 0.2.0 resends dead outbox pages unless they are marked sent or deleted first.
