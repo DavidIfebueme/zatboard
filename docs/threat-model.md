@@ -149,7 +149,7 @@ Residual risk: high. There is no way to make the coordinator unable to read cont
 
 ### Reorg
 
-A memo is applied only after `finality_depth` confirmations. Defaults are 10 on testnet and 6 on mainnet. The cursor stores the height and block hash. Every poll checks continuity. On a mismatch, the coordinator resets to `height - rescan_depth` and re-reads.
+A memo is applied only after `finality_depth` confirmations. Defaults are 1 on testnet and 6 on mainnet. The cursor stores the height and block hash. Every poll checks continuity. On a mismatch, the coordinator resets to `height - rescan_depth` and re-reads.
 
 Commands are idempotent by request id and by `(txid, memo_key)`, so re-application is safe.
 

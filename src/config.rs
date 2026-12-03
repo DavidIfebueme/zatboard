@@ -23,7 +23,7 @@ impl Default for CoordinatorConfig {
             data_dir: PathBuf::from("./coordinator_data"),
             indexer: "https://testnet.zec.rocks:443".to_string(),
             chain: ChainType::Testnet,
-            finality_depth: 10,
+            finality_depth: 1,
             rescan_depth: 20,
             daily_challenge_limit: 100,
             hourly_command_limit: 60,
@@ -120,7 +120,7 @@ impl CoordinatorConfig {
     pub fn default_finality_depth(chain: ChainType) -> u32 {
         match chain {
             ChainType::Mainnet => 6,
-            _ => 10,
+            _ => 1,
         }
     }
 
@@ -254,7 +254,7 @@ mod tests {
     #[test]
     fn parses_depth_settings_and_defaults() {
         let absent = CoordinatorConfig::parse("indexer=https://example.test:443\n").unwrap();
-        assert_eq!((absent.finality_depth, absent.rescan_depth), (10, 20));
+        assert_eq!((absent.finality_depth, absent.rescan_depth), (1, 20));
         let present = CoordinatorConfig::parse("finality_depth=6\nrescan_depth=40\n").unwrap();
         assert_eq!((present.finality_depth, present.rescan_depth), (6, 40));
     }
@@ -345,7 +345,7 @@ mod tests {
     fn uses_chain_specific_depth_defaults() {
         assert_eq!(
             CoordinatorConfig::default_finality_depth(ChainType::Testnet),
-            10
+            1
         );
         assert_eq!(
             CoordinatorConfig::default_rescan_depth(ChainType::Testnet),

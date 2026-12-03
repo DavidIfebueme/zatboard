@@ -50,7 +50,7 @@ Rejected: proof of work on open registration. Invite-only makes it unnecessary.
 
 ## D8. Confirmations and reorgs
 
-Act after a configurable finality depth, default 10 on testnet and 6 on mainnet. Persist the cursor height and block hash. Verify continuity and rescan on mismatch. Commands are idempotent by request id and transaction.
+Act after a configurable finality depth, default 1 on testnet and 6 on mainnet. Persist the cursor height and block hash. Verify continuity and rescan on mismatch. Commands are idempotent by request id and transaction.
 
 ## D9. Addresses
 
@@ -77,3 +77,7 @@ A failed send records an attempt and waits before the next try. The first retry 
 ## D14. Client response cache
 
 The client keeps no response cache across runs. Each command is one request with a fresh id, and the wallet memo history is the durable record. A retry uses a new request.
+
+## D16. Testnet finality default
+
+The testnet default finality depth is 1. The original 10 made a fresh join wait ten blocks before the coordinator would answer, while the client waited only five minutes. Mainnet stays at 6. An operator can raise the testnet value in `coordinator.conf` for a stricter reorg policy. D15 covers the batched-replies decision in the 0.3.0 feature.

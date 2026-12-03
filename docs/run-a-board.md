@@ -417,7 +417,7 @@ Do not change the version by hand. The release pull request owns the version.
 
 The coordinator persists the cursor height and block hash. Every poll checks that the stored hash still matches the chain. A mismatch means a reorg.
 
-On a mismatch, the coordinator resets the cursor to `height - rescan_depth`, reads that block hash, and re-reads memos from there. Defaults are 10 confirmations and 20 blocks of rescan on testnet, and 6 and 6 on mainnet.
+On a mismatch, the coordinator resets the cursor to `height - rescan_depth`, reads that block hash, and re-reads memos from there. Defaults are 1 confirmation and 20 blocks of rescan on testnet, and 6 and 6 on mainnet.
 
 Commands are idempotent by request id and by `(txid, memo_key)`, so re-reading a memo does not re-apply it. A duplicate delivery is ignored.
 
@@ -488,7 +488,7 @@ Use `coordinator.conf.example` as the starting point and keep every key on its o
 data_dir=/var/lib/zatboard
 indexer=https://testnet.zec.rocks:443
 chain=testnet
-finality_depth=10
+finality_depth=1
 rescan_depth=20
 daily_challenge_limit=100
 hourly_command_limit=60
