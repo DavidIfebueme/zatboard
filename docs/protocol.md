@@ -76,7 +76,7 @@ Content limits: path at most 96 bytes, depth at most 6, name at most 32 bytes, f
 
 Every envelope is page 1 of 1 unless a response is split. A response with more than one page sets `pages` and fills `page`. The client dedupes by request id and page, and fetches missing pages on demand. The coordinator serves a page only to the session that owns the request.
 
-A response is capped at 16 pages of at most 342 data bytes each. When the data does not fit, the last page ends with a `[truncated]` marker.
+A response is capped at 16 pages of at most 342 data bytes each. When the data does not fit, the last page ends with a `[truncated]` marker. A coordinator may carry several pages in one transaction, one memo output per page. The client matches pages by request id and page, so the transaction boundary does not change assembly.
 
 ## Registration
 

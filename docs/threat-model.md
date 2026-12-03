@@ -109,6 +109,10 @@ The current tree has the floor and the outbox. It does not have the monthly ceil
 
 Residual risk: a compromised member token can spend up to the hourly limit until the token is revoked or the balance runs out.
 
+### Batched replies
+
+The coordinator can put up to 16 reply pages in one transaction, each as a zero-value output with its own memo. An observer sees one transaction with several shielded outputs, not the recipient addresses or the memo contents. Recipients can decrypt only their own output, so they do not learn the other recipients. The visible fact is that the coordinator served several replies at once. An operator who wants one transaction per reply sets `outbox_batch_size = 1`. A crash after broadcast can resend a batch; the client dedupes by request id and page, so content is not duplicated for the member, but up to 16 page fees can be wasted.
+
 ### ACL bypass
 
 The design uses an ancestor-checked ACL. A read requires read permission on the node and on every ancestor. A write requires write permission on the parent and on the target. Nodes are private by default. `/board` is members-write. The root is owned by the admin and readable by members.

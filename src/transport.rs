@@ -25,14 +25,30 @@ pub struct SentMemo {
     pub txid: TxId,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BatchItem {
+    pub to: String,
+    pub memo: Vec<u8>,
+}
+
 #[derive(Debug, thiserror::Error)]
 pub enum TransportError {
     #[error("indexer unavailable: {0}")]
     Indexer(String),
-    #[error("send rejected: {0}")]
-    Send(String),
+    #[error("invalid memo: {0}")]
+    Memo(String),
+    #[error("wallet failed: {0}")]
+    Wallet(String),
     #[error("invalid recipient: {0}")]
     Recipient(String),
+    #[error("broadcast outcome unknown: {0}")]
+    Ambiguous(String),
+    #[error("request construction failed: {0}")]
+    Request(String),
+    #[error("protocol violation: proposal produced {count} transactions: {txids:?}")]
+    Protocol { count: usize, txids: Vec<String> },
+    #[error("batch not supported: {0}")]
+    Unsupported(String),
 }
 
 #[async_trait]
@@ -44,6 +60,7 @@ pub trait MemoTransport: Send + Sync {
     async fn sync(&self) -> Result<(), TransportError>;
     async fn received_since(&self, height: u32) -> Result<Vec<InboundMemo>, TransportError>;
     async fn send(&self, to: &str, memo: &[u8]) -> Result<TxId, TransportError>;
+    async fn send_many(&self, items: &[BatchItem]) -> Result<TxId, TransportError>;
     fn indexer_protocol(&self) -> Option<String> {
         None
     }
@@ -141,19 +158,93 @@ impl MemoTransport for FakeTransport {
     }
 
     async fn send(&self, to: &str, memo: &[u8]) -> Result<TxId, TransportError> {
-        if to.is_empty() {
-            return Err(TransportError::Recipient("empty address".to_string()));
+        self.send_many(&[BatchItem {
+            to: to.to_string(),
+            memo: memo.to_vec(),
+        }])
+        .await
+    }
+
+    async fn send_many(&self, items: &[BatchItem]) -> Result<TxId, TransportError> {
+        if items.is_empty() {
+            return Err(TransportError::Request("empty batch".to_string()));
         }
-        if memo.is_empty() {
-            return Err(TransportError::Send("empty memo".to_string()));
+        for item in items {
+            if item.to.is_empty() {
+                return Err(TransportError::Recipient("empty address".to_string()));
+            }
+            if item.memo.is_empty() {
+                return Err(TransportError::Memo("empty memo".to_string()));
+            }
         }
         let txid = TxId(format!("fake-{}", NEXT_TX.fetch_add(1, Ordering::Relaxed)));
         let mut state = self.state.lock().await;
-        state.sent.push(SentMemo {
-            to: to.to_string(),
-            memo: memo.to_vec(),
-            txid: txid.clone(),
-        });
+        for item in items {
+            state.sent.push(SentMemo {
+                to: item.to.clone(),
+                memo: item.memo.clone(),
+                txid: txid.clone(),
+            });
+        }
         Ok(txid)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn a_batch_carries_two_distinct_memos_in_one_transaction() {
+        let transport = FakeTransport::new("u1coordinator");
+        let txid = transport
+            .send_many(&[
+                BatchItem {
+                    to: "u1alice".to_string(),
+                    memo: b"memo-a".to_vec(),
+                },
+                BatchItem {
+                    to: "u1bob".to_string(),
+                    memo: b"memo-b".to_vec(),
+                },
+            ])
+            .await
+            .unwrap();
+        let sent = transport.sent().await;
+        assert_eq!(sent.len(), 2);
+        assert!(sent.iter().all(|memo| memo.txid == txid));
+        assert_eq!(sent[0].to, "u1alice");
+        assert_eq!(sent[0].memo, b"memo-a");
+        assert_eq!(sent[1].to, "u1bob");
+        assert_eq!(sent[1].memo, b"memo-b");
+    }
+
+    #[tokio::test]
+    async fn a_batch_rejects_a_bad_item_before_sending_anything() {
+        let transport = FakeTransport::new("u1coordinator");
+        let error = transport
+            .send_many(&[
+                BatchItem {
+                    to: "u1alice".to_string(),
+                    memo: b"fine".to_vec(),
+                },
+                BatchItem {
+                    to: "u1bob".to_string(),
+                    memo: Vec::new(),
+                },
+            ])
+            .await
+            .unwrap_err();
+        assert!(matches!(error, TransportError::Memo(_)));
+        assert!(transport.sent().await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn an_empty_batch_is_rejected() {
+        let transport = FakeTransport::new("u1coordinator");
+        assert!(matches!(
+            transport.send_many(&[]).await,
+            Err(TransportError::Request(_))
+        ));
     }
 }

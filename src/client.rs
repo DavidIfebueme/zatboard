@@ -490,6 +490,37 @@ pub async fn exchange(
     Ok(response)
 }
 
+async fn find_page(
+    transport: &dyn MemoTransport,
+    request_id: [u8; 16],
+    page: u8,
+    pages_total: u8,
+) -> Result<Option<Response>, ClientError> {
+    for memo in transport.received_since(0).await? {
+        let Ok(envelope) = Envelope::decode(&memo.text) else {
+            continue;
+        };
+        if envelope.kind != Kind::Response || envelope.id != request_id || envelope.page != page {
+            continue;
+        }
+        if envelope.pages != pages_total {
+            return Err(ClientError::Unexpected(format!(
+                "page {page} reports {} pages, the first page reported {pages_total}",
+                envelope.pages
+            )));
+        }
+        let body =
+            Body::decode(&envelope.body).map_err(|error| ClientError::Body(error.to_string()))?;
+        let Body::Response(response) = body else {
+            return Err(ClientError::Unexpected(
+                "a response frame carried a non-response body".to_string(),
+            ));
+        };
+        return Ok(Some(response));
+    }
+    Ok(None)
+}
+
 pub async fn execute_command(
     transport: &dyn MemoTransport,
     board: &BoardConfig,
@@ -519,6 +550,15 @@ pub async fn execute_command(
     let mut assembler = PageAssembler::new(envelope.pages)?;
     assembler.push(1, &data)?;
     while let Some(page) = assembler.next_page() {
+        if let Some(response) = find_page(transport, id, page, envelope.pages).await? {
+            match response {
+                Response::Ok { data } => {
+                    assembler.push(page, &data)?;
+                    continue;
+                }
+                other => return Ok(other),
+            }
+        }
         let fetch_id = new_request_id();
         send_request(
             transport,
@@ -1396,7 +1436,7 @@ pub enum ClientError {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::transport::{FakeTransport, InboundMemo, TxId};
+    use crate::transport::{BatchItem, FakeTransport, InboundMemo, TxId};
     use tempfile::tempdir;
 
     const ADDRESS: &str = "utest10c5kutapazdnf8ztl3pu43nkfsjx89fy3uuff8tsmxm6s86j37pe7uz94z5jhkl49pqe8yz75rlsaygexk6jpaxwx0esjr8wm5ut7d5s";
@@ -1906,6 +1946,7 @@ mod tests {
         transport: FakeTransport,
         pages: tokio::sync::Mutex<BTreeMap<[u8; 16], Vec<String>>>,
         refuse_pages: bool,
+        prefetch: bool,
     }
 
     impl CardServer {
@@ -1914,12 +1955,20 @@ mod tests {
                 transport: FakeTransport::new(ADDRESS),
                 pages: tokio::sync::Mutex::new(BTreeMap::new()),
                 refuse_pages: false,
+                prefetch: false,
             }
         }
 
         fn refusing() -> Self {
             Self {
                 refuse_pages: true,
+                ..Self::new()
+            }
+        }
+
+        fn prefetching() -> Self {
+            Self {
+                prefetch: true,
                 ..Self::new()
             }
         }
@@ -1942,7 +1991,13 @@ mod tests {
                 Command::History { .. } => {
                     let chunks = vec!["a".repeat(340), "b".repeat(340), "c".to_string()];
                     self.pages.lock().await.insert(envelope.id, chunks.clone());
-                    self.deliver(envelope.id, 1, &chunks).await;
+                    if self.prefetch {
+                        for page in 1..=chunks.len() as u8 {
+                            self.deliver(envelope.id, page, &chunks).await;
+                        }
+                    } else {
+                        self.deliver(envelope.id, 1, &chunks).await;
+                    }
                 }
                 Command::Page { request_id, page } => {
                     if self.refuse_pages {
@@ -2044,6 +2099,14 @@ mod tests {
             self.respond(memo).await;
             Ok(txid)
         }
+
+        async fn send_many(&self, items: &[BatchItem]) -> Result<TxId, TransportError> {
+            let mut last = None;
+            for item in items {
+                last = Some(self.send(&item.to, &item.memo).await?);
+            }
+            last.ok_or_else(|| TransportError::Request("empty batch".to_string()))
+        }
     }
 
     #[tokio::test]
@@ -2074,6 +2137,38 @@ mod tests {
         assert!(
             matches!(error, ClientError::Remote { ref message, .. } if message == "invalid page")
         );
+    }
+
+    #[tokio::test]
+    async fn prefetched_pages_are_used_without_a_page_fetch() {
+        let server = CardServer::prefetching();
+        let board = BoardConfig {
+            name: "work".to_string(),
+            address: ADDRESS.to_string(),
+            reply: Some(ADDRESS.to_string()),
+            token: Some([7; 16]),
+            protocol: PROTOCOL_VERSION,
+        };
+        let response = tokio::time::timeout(
+            Duration::from_secs(2),
+            execute_command(
+                &server,
+                &board,
+                Command::History {
+                    path: "/board".to_string(),
+                    limit: 5,
+                    before: None,
+                },
+            ),
+        )
+        .await
+        .expect("the client assembles prefetched pages")
+        .unwrap();
+        let Response::Ok { data } = response else {
+            panic!("expected ok response");
+        };
+        assert_eq!(data, format!("{}{}c", "a".repeat(340), "b".repeat(340)));
+        assert_eq!(server.transport.sent().await.len(), 1);
     }
 
     #[tokio::test]

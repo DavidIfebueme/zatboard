@@ -4,8 +4,8 @@ use crate::body::{Body, BodyError, Command, ErrorCode, Response};
 use crate::envelope::{Envelope, EnvelopeError, Flags, Kind};
 use crate::fs::{Fs, FsError};
 use crate::identity::{Identity, IdentityError};
-use crate::store::{PageText, Store, StoreError, User};
-use crate::transport::{InboundMemo, MemoTransport, TransportError};
+use crate::store::{OutboxPage, PageText, Store, StoreError, User};
+use crate::transport::{BatchItem, InboundMemo, MemoTransport, TransportError};
 use crate::wallet::parse_shielded_recipient;
 
 const DAY_SECONDS: i64 = 24 * 60 * 60;
@@ -15,6 +15,9 @@ const ZERO_TOKEN: [u8; 16] = [0u8; 16];
 const PAGE_DATA_BYTES: usize = 342;
 const MAX_PAGES: usize = 16;
 const TRUNCATION_MARKER: &str = "\n[truncated]";
+const MAX_ATTEMPTS: u32 = 5;
+const MAX_BATCH_ATTEMPTS: u32 = 5;
+const FEE_PER_ACTION: u64 = 5_000;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct HandlerConfig {
@@ -23,6 +26,7 @@ pub struct HandlerConfig {
     pub failed_attempt_limit: u32,
     pub lockout_seconds: i64,
     pub balance_floor_zat: u64,
+    pub outbox_batch_size: usize,
 }
 
 pub struct Handler {
@@ -373,38 +377,130 @@ impl Handler {
     pub async fn flush_outbox(&self) -> Result<OutboxReport, HandlerError> {
         let mut report = OutboxReport::default();
         let floor = self.config.balance_floor_zat;
-        for page in self.store.queued_outbox()? {
-            if floor > 0 && self.transport.balance_zat().await? < floor {
-                report.pending = self.store.pending_outbox()?;
-                report.blocked = true;
-                report.last_error = Some(format!("balance below floor of {floor} zats"));
-                return Ok(report);
+        let batch_size = self.config.outbox_batch_size.max(1);
+        loop {
+            let pages = self.store.queued_outbox_batch(batch_size)?;
+            if pages.is_empty() {
+                break;
             }
-            let Some(user) = self.store.user_by_id(page.user_id)? else {
-                return Err(
-                    StoreError::Write(format!("outbox row {} has no user", page.id)).into(),
-                );
-            };
-            match self
-                .transport
-                .send(&user.reply_ua, page.text.as_bytes())
-                .await
-            {
-                Ok(_) => {
-                    self.store.mark_sent(page.id)?;
-                    report.sent += 1;
-                }
-                Err(error) => {
-                    self.store
-                        .record_attempt(page.id, backoff_seconds(page.attempts))?;
+            if floor > 0 {
+                let estimate = FEE_PER_ACTION * (pages.len() as u64 + 3).max(2);
+                if self.transport.balance_zat().await? < floor.saturating_add(estimate) {
                     report.pending = self.store.pending_outbox()?;
-                    report.last_error = Some(error.to_string());
+                    report.dead = self.store.dead_outbox()?;
+                    report.blocked = true;
+                    report.last_error = Some(format!("balance below floor of {floor} zats"));
+                    return Ok(report);
+                }
+            }
+            let mut items = Vec::with_capacity(pages.len());
+            let mut users = Vec::with_capacity(pages.len());
+            for page in &pages {
+                let Some(user) = self.store.user_by_id(page.user_id)? else {
+                    return Err(
+                        StoreError::Write(format!("outbox row {} has no user", page.id)).into(),
+                    );
+                };
+                items.push(BatchItem {
+                    to: user.reply_ua.clone(),
+                    memo: page.text.as_bytes().to_vec(),
+                });
+                users.push(user);
+            }
+            let ids: Vec<i64> = pages.iter().map(|page| page.id).collect();
+            match self.transport.send_many(&items).await {
+                Ok(txid) => {
+                    self.store.mark_sent_many(&ids, &txid.0)?;
+                    report.sent += pages.len() as u32;
+                    report.batches += 1;
+                }
+                Err(TransportError::Protocol { txids, .. }) => {
+                    let txid = txids.first().cloned().unwrap_or_default();
+                    self.store.mark_sent_many(&ids, &txid)?;
+                    report.sent += pages.len() as u32;
+                    report.batches += 1;
+                    report.protocol_warnings += 1;
+                }
+                Err(TransportError::Request(message)) => {
+                    report.pending = self.store.pending_outbox()?;
+                    report.dead = self.store.dead_outbox()?;
+                    report.last_error = Some(message);
+                    return Ok(report);
+                }
+                Err(TransportError::Recipient(message))
+                | Err(TransportError::Memo(message))
+                | Err(TransportError::Unsupported(message)) => {
+                    let error = self.flush_individually(&pages, &users, &mut report).await?;
+                    report.pending = self.store.pending_outbox()?;
+                    report.dead = self.store.dead_outbox()?;
+                    report.last_error = Some(error.unwrap_or(message));
+                    return Ok(report);
+                }
+                Err(TransportError::Indexer(message))
+                | Err(TransportError::Wallet(message))
+                | Err(TransportError::Ambiguous(message)) => {
+                    let attempts = pages.iter().map(|page| page.attempts).max().unwrap_or(0);
+                    if attempts >= MAX_BATCH_ATTEMPTS {
+                        let error = self.flush_individually(&pages, &users, &mut report).await?;
+                        report.pending = self.store.pending_outbox()?;
+                        report.dead = self.store.dead_outbox()?;
+                        report.last_error = Some(error.unwrap_or(message));
+                        return Ok(report);
+                    }
+                    self.store
+                        .record_attempt_many(&ids, backoff_seconds(attempts))?;
+                    report.pending = self.store.pending_outbox()?;
+                    report.dead = self.store.dead_outbox()?;
+                    report.last_error = Some(message);
                     return Ok(report);
                 }
             }
         }
         report.pending = self.store.pending_outbox()?;
+        report.dead = self.store.dead_outbox()?;
         Ok(report)
+    }
+
+    async fn flush_individually(
+        &self,
+        pages: &[OutboxPage],
+        users: &[User],
+        report: &mut OutboxReport,
+    ) -> Result<Option<String>, HandlerError> {
+        let mut last_error = None;
+        for (page, user) in pages.iter().zip(users) {
+            match self
+                .transport
+                .send(&user.reply_ua, page.text.as_bytes())
+                .await
+            {
+                Ok(txid) => {
+                    self.store.mark_sent_many(&[page.id], &txid.0)?;
+                    report.sent += 1;
+                }
+                Err(TransportError::Protocol { txids, .. }) => {
+                    let txid = txids.first().cloned().unwrap_or_default();
+                    self.store.mark_sent_many(&[page.id], &txid)?;
+                    report.sent += 1;
+                    report.protocol_warnings += 1;
+                }
+                Err(TransportError::Recipient(message)) | Err(TransportError::Memo(message)) => {
+                    if page.attempts + 1 >= MAX_ATTEMPTS {
+                        self.store.dead_letter(&[page.id])?;
+                    } else {
+                        self.store
+                            .record_attempt_many(&[page.id], backoff_seconds(page.attempts))?;
+                    }
+                    last_error = Some(message);
+                }
+                Err(error) => {
+                    self.store
+                        .record_attempt_many(&[page.id], backoff_seconds(page.attempts))?;
+                    return Ok(Some(error.to_string()));
+                }
+            }
+        }
+        Ok(last_error)
     }
 
     async fn send_response(
@@ -456,7 +552,10 @@ impl Handler {
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct OutboxReport {
     pub sent: u32,
+    pub batches: u32,
     pub pending: u32,
+    pub dead: u32,
+    pub protocol_warnings: u32,
     pub blocked: bool,
     pub last_error: Option<String>,
 }
@@ -601,7 +700,7 @@ pub enum HandlerError {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::transport::{FakeTransport, SentMemo, TxId};
+    use crate::transport::{BatchItem, FakeTransport, SentMemo, TxId};
     use std::sync::atomic::{AtomicUsize, Ordering};
     use tempfile::tempdir;
 
@@ -693,13 +792,63 @@ mod tests {
         }
 
         async fn send(&self, to: &str, memo: &[u8]) -> Result<TxId, TransportError> {
+            self.send_many(&[BatchItem {
+                to: to.to_string(),
+                memo: memo.to_vec(),
+            }])
+            .await
+        }
+
+        async fn send_many(&self, items: &[BatchItem]) -> Result<TxId, TransportError> {
             let remaining = self.remaining_failures.load(Ordering::SeqCst);
             if remaining > 0 {
                 self.remaining_failures
                     .store(remaining - 1, Ordering::SeqCst);
-                return Err(TransportError::Send("injected send failure".to_string()));
+                return Err(TransportError::Wallet("injected send failure".to_string()));
             }
+            self.inner.send_many(items).await
+        }
+    }
+
+    struct ProtocolTransport {
+        inner: FakeTransport,
+    }
+
+    #[async_trait::async_trait]
+    impl MemoTransport for ProtocolTransport {
+        async fn own_address(&self) -> Result<String, TransportError> {
+            self.inner.own_address().await
+        }
+
+        async fn balance_zat(&self) -> Result<u64, TransportError> {
+            self.inner.balance_zat().await
+        }
+
+        async fn synced_height(&self) -> Result<u32, TransportError> {
+            self.inner.synced_height().await
+        }
+
+        async fn block_hash(&self, height: u32) -> Result<[u8; 32], TransportError> {
+            self.inner.block_hash(height).await
+        }
+
+        async fn sync(&self) -> Result<(), TransportError> {
+            self.inner.sync().await
+        }
+
+        async fn received_since(&self, height: u32) -> Result<Vec<InboundMemo>, TransportError> {
+            self.inner.received_since(height).await
+        }
+
+        async fn send(&self, to: &str, memo: &[u8]) -> Result<TxId, TransportError> {
             self.inner.send(to, memo).await
+        }
+
+        async fn send_many(&self, _items: &[BatchItem]) -> Result<TxId, TransportError> {
+            Err(TransportError::Protocol {
+                count: 2,
+                txids: vec!["tx-a".to_string(), "tx-b".to_string()],
+            })
         }
     }
 
@@ -710,6 +859,7 @@ mod tests {
             failed_attempt_limit: 3,
             lockout_seconds: 3600,
             balance_floor_zat: 0,
+            outbox_batch_size: 16,
         }
     }
 
@@ -1488,10 +1638,58 @@ mod tests {
         assert!(fixture.sent().await.is_empty());
 
         fixture.transport.set_balance(10_000).await;
+        let at_floor = fixture.handler.flush_outbox().await.unwrap();
+        assert!(at_floor.blocked);
+
+        fixture.transport.set_balance(30_000).await;
         let sent = fixture.handler.flush_outbox().await.unwrap();
         assert!(!sent.blocked);
         assert_eq!(sent.sent, 1);
         assert_eq!(fixture.sent().await.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn three_queued_replies_go_out_in_one_batch() {
+        let fixture = Fixture::new(config());
+        board(&fixture);
+        let (_, alice) = session(&fixture, ALICE, "alice");
+        let (_, bob) = session(&fixture, BOB, "bob");
+        let (_, carol) = session(&fixture, "u1carol", "carol");
+        deliver(&fixture, alice, [30; 16], Command::Whoami).await;
+        deliver(&fixture, bob, [31; 16], Command::Whoami).await;
+        deliver(&fixture, carol, [32; 16], Command::Whoami).await;
+
+        let report = fixture.handler.flush_outbox().await.unwrap();
+        assert_eq!(report.sent, 3);
+        assert_eq!(report.batches, 1);
+        let sent = fixture.sent().await;
+        assert_eq!(sent.len(), 3);
+        assert!(sent.iter().all(|memo| memo.txid == sent[0].txid));
+    }
+
+    #[tokio::test]
+    async fn a_protocol_result_marks_the_batch_sent_without_resending() {
+        let recorder = FakeTransport::new("u1coordinator");
+        let fixture = Fixture::with(
+            config(),
+            Arc::new(ProtocolTransport {
+                inner: recorder.clone(),
+            }),
+            recorder,
+        );
+        board(&fixture);
+        let (_, token) = session(&fixture, ALICE, "alice");
+        deliver(&fixture, token, [33; 16], Command::Whoami).await;
+
+        let first = fixture.handler.flush_outbox().await.unwrap();
+        assert_eq!(first.sent, 1);
+        assert_eq!(first.batches, 1);
+        assert_eq!(first.protocol_warnings, 1);
+        assert_eq!(fixture.store.pending_outbox().unwrap(), 0);
+
+        let second = fixture.handler.flush_outbox().await.unwrap();
+        assert_eq!(second.sent, 0);
+        assert_eq!(second.batches, 0);
     }
 
     #[test]

@@ -18,7 +18,7 @@ use zingolib::netutils::{GrpcIndexer, Indexer};
 use zingolib::perspective::value_transfer::ValueTransferKind;
 use zip32::AccountId;
 
-use crate::transport::{InboundMemo, MemoTransport, TransportError, TxId};
+use crate::transport::{BatchItem, InboundMemo, MemoTransport, TransportError, TxId};
 use crate::wallet::secure_wallet;
 
 const SYNC_TIMEOUT: Duration = Duration::from_secs(300);
@@ -212,48 +212,74 @@ impl MemoTransport for ZingolibTransport {
     }
 
     async fn send(&self, to: &str, memo: &[u8]) -> Result<TxId, TransportError> {
-        let recipient = to
-            .parse::<ZcashAddress>()
-            .map_err(|error| TransportError::Recipient(error.to_string()))?;
-        if !recipient.can_receive_memo() {
-            return Err(TransportError::Recipient(
-                "recipient cannot receive a memo".to_string(),
-            ));
-        }
-        if memo.is_empty() {
-            return Err(TransportError::Send("empty memo".to_string()));
-        }
-        let memo =
-            MemoBytes::from_bytes(memo).map_err(|error| TransportError::Send(error.to_string()))?;
-        let request = transaction_request_from_receivers(vec![Receiver {
-            recipient_address: recipient,
-            amount: Zatoshis::ZERO,
-            memo: Some(memo),
+        self.send_many(&[BatchItem {
+            to: to.to_string(),
+            memo: memo.to_vec(),
         }])
-        .map_err(|error| TransportError::Send(format!("{error:?}")))?;
+        .await
+    }
+
+    async fn send_many(&self, items: &[BatchItem]) -> Result<TxId, TransportError> {
+        if items.is_empty() {
+            return Err(TransportError::Request("empty batch".to_string()));
+        }
+        let mut receivers = Vec::with_capacity(items.len());
+        for item in items {
+            let recipient = item
+                .to
+                .parse::<ZcashAddress>()
+                .map_err(|error| TransportError::Recipient(error.to_string()))?;
+            if !recipient.can_receive_memo() {
+                return Err(TransportError::Recipient(
+                    "recipient cannot receive a memo".to_string(),
+                ));
+            }
+            if item.memo.is_empty() {
+                return Err(TransportError::Memo("empty memo".to_string()));
+            }
+            let memo = MemoBytes::from_bytes(&item.memo)
+                .map_err(|error| TransportError::Memo(error.to_string()))?;
+            receivers.push(Receiver {
+                recipient_address: recipient,
+                amount: Zatoshis::ZERO,
+                memo: Some(memo),
+            });
+        }
+        let request = transaction_request_from_receivers(receivers)
+            .map_err(|error| TransportError::Request(format!("{error:?}")))?;
         let mut client = self.client.lock().await;
-        let sync = client
-            .sync_to_tip_and_await()
+        let sync = tokio::time::timeout(SYNC_TIMEOUT, client.sync_to_tip_and_await())
             .await
+            .map_err(|_| TransportError::Indexer("sync timed out".to_string()))?
             .map_err(|error| TransportError::Indexer(format!("{error:?}")))?;
         client
             .flush()
             .await
-            .map_err(|error| TransportError::Indexer(format!("{error:?}")))?;
+            .map_err(|error| TransportError::Wallet(format!("{error:?}")))?;
         secure_wallet(&client.wallet_path())
-            .map_err(|error| TransportError::Send(format!("{error:?}")))?;
+            .map_err(|error| TransportError::Wallet(format!("{error:?}")))?;
         *self.synced_height.lock().await = Some(sync.sync_end_height.into());
         let reports = client
             .quick_send_reported(request, AccountId::ZERO, true)
             .await
-            .map_err(|error| TransportError::Send(format!("{error:?}")))?;
+            .map_err(|error| TransportError::Ambiguous(format!("{error:?}")))?;
+        if reports.len() != 1 {
+            let txids = reports
+                .iter()
+                .map(|report| report.txid.to_string())
+                .collect::<Vec<_>>();
+            return Err(TransportError::Protocol {
+                count: reports.len(),
+                txids,
+            });
+        }
         let txid = TxId(reports.first().txid.to_string());
-        client
-            .flush()
-            .await
-            .map_err(|error| TransportError::Send(format!("{error:?}")))?;
-        secure_wallet(&client.wallet_path())
-            .map_err(|error| TransportError::Send(format!("{error:?}")))?;
+        if let Err(error) = client.flush().await {
+            eprintln!("send flush failed after broadcast: {error:?}");
+        }
+        if let Err(error) = secure_wallet(&client.wallet_path()) {
+            eprintln!("wallet secure failed after broadcast: {error:?}");
+        }
         Ok(txid)
     }
 }

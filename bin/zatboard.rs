@@ -31,7 +31,7 @@ async fn main() {
 }
 
 fn funding_hint(error: &ClientError) -> Option<&'static str> {
-    let ClientError::Transport(TransportError::Send(message)) = error else {
+    let ClientError::Transport(TransportError::Wallet(message)) = error else {
         return None;
     };
     let message = message.to_ascii_lowercase();
