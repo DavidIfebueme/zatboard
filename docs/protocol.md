@@ -21,7 +21,7 @@ The frame layer treats the body as opaque bytes.
 
 ## Body
 
-The body starts with a tag byte. Integers are big-endian. A string is a `u16` byte length followed by UTF-8 bytes. Byte arrays are fixed at 16 bytes in version 1.
+The body starts with a tag byte. Integers are big-endian. A string is a `u16` byte length followed by UTF-8 bytes. A byte field is a `u16` byte length followed by raw bytes. Byte arrays are fixed at 16 bytes in version 1.
 
 | Tag | Body | Layout |
 | --- | --- | --- |
@@ -48,6 +48,7 @@ Command tags and fields:
 | 11 | Page | 16 request id bytes, `u8` page |
 | 12 | Whoami | none |
 | 13 | Logout | none |
+| 14 | Caps | `u8` bits |
 
 The presence byte is 1 when `before` follows and 0 when it is absent. Any other value is invalid. Modes are 1 private, 2 members read, 3 members write. Permissions are 1 read, 2 write.
 
@@ -59,6 +60,9 @@ Response status and payload:
 | 1 | Err | `u8` code, string message |
 | 2 | Challenge | 16 challenge bytes |
 | 3 | Token | 16 token bytes |
+| 4 | Compressed | byte field of raw DEFLATE data |
+
+The status byte identifies the codec. Status 4 is raw DEFLATE (RFC 1951) of the UTF-8 response text. Status 5 is reserved for Brotli. An old client rejects status 4 with `InvalidStatus` instead of misparsing the page.
 
 Error codes are 1 EAUTH, 2 EACL, 3 ENOTFOUND, 4 EINVAL, 5 ERATE, 6 EBUSY, 7 EINTERNAL.
 
@@ -77,6 +81,14 @@ Content limits: path at most 96 bytes, depth at most 6, name at most 32 bytes, f
 Every envelope is page 1 of 1 unless a response is split. A response with more than one page sets `pages` and fills `page`. The client dedupes by request id and page, and fetches missing pages on demand. The coordinator serves a page only to the session that owns the request.
 
 A response is capped at 16 pages of at most 342 data bytes each. When the data does not fit, the last page ends with a `[truncated]` marker. A coordinator may carry several pages in one transaction, one memo output per page. The client matches pages by request id and page, so the transaction boundary does not change assembly.
+
+A compressed response is split after deflation, so each page carries part of one DEFLATE stream. The client learns the codec from page 1 and rejects a later page with a different status. The `[truncated]` marker sits inside the compressed stream, so a reader finds it only after inflating the reassembled text. The coordinator truncates to 32 KiB before deflating, then shrinks the prefix until the compressed bytes fit 16 pages. A compressed reply is never written to the response cache, so a replay always serves a raw cached page.
+
+## Capability handshake
+
+A client sends `Caps` with bit 0 set after it receives a session token. Bit 0 means the client can inflate raw DEFLATE. The command is fire and forget. An old coordinator drops the unknown tag silently, and the client does not wait for a reply.
+
+The coordinator stores the bits on the session row, keyed by the token hash. The flag is per session, so a re-login starts at zero and the client sends `Caps` again. `Caps` runs through the command path, so it consumes one hourly rate-limit slot. Compression stays off unless the coordinator sets `compression_enabled`.
 
 ## Registration
 
