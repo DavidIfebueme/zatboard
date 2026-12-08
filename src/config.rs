@@ -17,6 +17,7 @@ pub struct CoordinatorConfig {
     pub balance_floor_zat: u64,
     pub max_monthly_fee_zat: u64,
     pub outbox_batch_size: u32,
+    pub compression_enabled: bool,
 }
 
 impl Default for CoordinatorConfig {
@@ -34,6 +35,7 @@ impl Default for CoordinatorConfig {
             balance_floor_zat: 5_000_000,
             max_monthly_fee_zat: 0,
             outbox_batch_size: 16,
+            compression_enabled: false,
         }
     }
 }
@@ -94,6 +96,7 @@ impl CoordinatorConfig {
                 "balance_floor_zat" => config.balance_floor_zat = parse_u64(key, value)?,
                 "max_monthly_fee_zat" => config.max_monthly_fee_zat = parse_u64(key, value)?,
                 "outbox_batch_size" => config.outbox_batch_size = parse_batch_size(key, value)?,
+                "compression_enabled" => config.compression_enabled = parse_bool(key, value)?,
                 other => return Err(ConfigError::UnknownKey(other.to_string())),
             }
         }
@@ -107,7 +110,7 @@ impl CoordinatorConfig {
         let text = format!(
             "data_dir={}\nindexer={}\nchain={}\nfinality_depth={}\nrescan_depth={}\n\
              daily_challenge_limit={}\nhourly_command_limit={}\nfailed_attempt_limit={}\nlockout_seconds={}\n\
-             balance_floor_zat={}\nmax_monthly_fee_zat={}\noutbox_batch_size={}\n",
+             balance_floor_zat={}\nmax_monthly_fee_zat={}\noutbox_batch_size={}\ncompression_enabled={}\n",
             self.data_dir.display(),
             self.indexer,
             self.chain,
@@ -119,7 +122,8 @@ impl CoordinatorConfig {
             self.lockout_seconds,
             self.balance_floor_zat,
             self.max_monthly_fee_zat,
-            self.outbox_batch_size
+            self.outbox_batch_size,
+            self.compression_enabled
         );
         fs::write(path, text).map_err(ConfigError::Write)?;
         secure(path)
@@ -190,6 +194,17 @@ fn parse_u64(key: &str, value: &str) -> Result<u64, ConfigError> {
     })
 }
 
+fn parse_bool(key: &str, value: &str) -> Result<bool, ConfigError> {
+    match value {
+        "true" => Ok(true),
+        "false" => Ok(false),
+        _ => Err(ConfigError::InvalidValue {
+            key: key.to_string(),
+            value: value.to_string(),
+        }),
+    }
+}
+
 #[cfg(unix)]
 fn secure(path: &Path) -> Result<(), ConfigError> {
     use std::os::unix::fs::PermissionsExt;
@@ -243,6 +258,7 @@ mod tests {
             balance_floor_zat: 2_000_000,
             max_monthly_fee_zat: 100_000_000,
             outbox_batch_size: 8,
+            compression_enabled: true,
         };
         config.save(&path).unwrap();
         assert_eq!(CoordinatorConfig::load(&path).unwrap(), config);
@@ -325,6 +341,20 @@ mod tests {
                 Err(ConfigError::InvalidValue { .. })
             ));
         }
+    }
+
+    #[test]
+    fn parses_compression_and_defaults_off() {
+        let absent = CoordinatorConfig::parse("indexer=https://example.test:443\n").unwrap();
+        assert!(!absent.compression_enabled);
+        let enabled = CoordinatorConfig::parse("compression_enabled=true\n").unwrap();
+        assert!(enabled.compression_enabled);
+        let disabled = CoordinatorConfig::parse("compression_enabled=false\n").unwrap();
+        assert!(!disabled.compression_enabled);
+        assert!(matches!(
+            CoordinatorConfig::parse("compression_enabled=yes\n"),
+            Err(ConfigError::InvalidValue { .. })
+        ));
     }
 
     #[test]
