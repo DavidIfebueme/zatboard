@@ -37,7 +37,8 @@ CREATE TABLE IF NOT EXISTS sessions (
     user_id INTEGER NOT NULL REFERENCES users(id),
     created_at INTEGER NOT NULL,
     expires_at INTEGER NOT NULL,
-    revoked_at INTEGER
+    revoked_at INTEGER,
+    caps INTEGER NOT NULL DEFAULT 0
 );
 CREATE TABLE IF NOT EXISTS invites (
     code_hash BLOB PRIMARY KEY,
@@ -67,6 +68,19 @@ CREATE TABLE IF NOT EXISTS responses (
     request_id BLOB NOT NULL,
     response TEXT NOT NULL,
     created_at INTEGER NOT NULL,
+    PRIMARY KEY (user_id, request_id)
+);
+CREATE TABLE IF NOT EXISTS response_stats (
+    user_id INTEGER NOT NULL,
+    request_id BLOB NOT NULL,
+    created_at INTEGER NOT NULL,
+    command TEXT NOT NULL,
+    raw_pages INTEGER NOT NULL,
+    sent_pages INTEGER NOT NULL,
+    raw_bytes INTEGER NOT NULL,
+    sent_bytes INTEGER NOT NULL,
+    codec TEXT NOT NULL,
+    truncated INTEGER NOT NULL DEFAULT 0,
     PRIMARY KEY (user_id, request_id)
 );
 CREATE TABLE IF NOT EXISTS limits (
@@ -257,6 +271,20 @@ pub struct PageText {
     pub page: u8,
     pub pages: u8,
     pub text: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResponseStat<'a> {
+    pub user_id: i64,
+    pub request_id: [u8; 16],
+    pub created_at: i64,
+    pub command: &'a str,
+    pub raw_pages: u32,
+    pub sent_pages: u32,
+    pub raw_bytes: u32,
+    pub sent_bytes: u32,
+    pub codec: &'a str,
+    pub truncated: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -727,6 +755,29 @@ impl Store {
         Ok(())
     }
 
+    pub fn session_caps(&self, token_hash: [u8; 32]) -> Result<u8, StoreError> {
+        let connection = self.lock()?;
+        let mut statement = connection
+            .prepare("SELECT caps FROM sessions WHERE token_hash = ?1")
+            .map_err(|error| StoreError::Read(error.to_string()))?;
+        let caps: Option<i64> = statement
+            .query_row(params![token_hash.as_slice()], |row| row.get(0))
+            .optional()
+            .map_err(|error| StoreError::Read(error.to_string()))?;
+        Ok(caps.and_then(|value| u8::try_from(value).ok()).unwrap_or(0))
+    }
+
+    pub fn set_session_caps(&self, token_hash: [u8; 32], caps: u8) -> Result<(), StoreError> {
+        let connection = self.lock()?;
+        connection
+            .execute(
+                "UPDATE sessions SET caps = ?2 WHERE token_hash = ?1",
+                params![token_hash.as_slice(), i64::from(caps)],
+            )
+            .map_err(|error| StoreError::Write(error.to_string()))?;
+        Ok(())
+    }
+
     pub fn create_challenge(
         &self,
         challenge_hash: [u8; 32],
@@ -838,6 +889,7 @@ impl Store {
         request_id: [u8; 16],
         pages: &[PageText],
         now: i64,
+        cache: bool,
     ) -> Result<(), StoreError> {
         let first = pages
             .first()
@@ -847,19 +899,55 @@ impl Store {
             .transaction()
             .map_err(|error| StoreError::Write(error.to_string()))?;
         insert_pages(&transaction, user_id, request_id, pages, now)?;
-        transaction
-            .execute(
-                "INSERT INTO responses (user_id, request_id, response, created_at)
-                 VALUES (?1, ?2, ?3, ?4)
-                 ON CONFLICT(user_id, request_id) DO UPDATE SET
-                     response = excluded.response,
-                     created_at = excluded.created_at",
-                params![user_id, request_id.as_slice(), first.text, now],
-            )
-            .map_err(|error| StoreError::Write(error.to_string()))?;
+        if cache {
+            transaction
+                .execute(
+                    "INSERT INTO responses (user_id, request_id, response, created_at)
+                     VALUES (?1, ?2, ?3, ?4)
+                     ON CONFLICT(user_id, request_id) DO UPDATE SET
+                         response = excluded.response,
+                         created_at = excluded.created_at",
+                    params![user_id, request_id.as_slice(), first.text, now],
+                )
+                .map_err(|error| StoreError::Write(error.to_string()))?;
+        }
         transaction
             .commit()
             .map_err(|error| StoreError::Write(error.to_string()))
+    }
+
+    pub fn record_response_stats(&self, stat: &ResponseStat<'_>) -> Result<(), StoreError> {
+        let connection = self.lock()?;
+        connection
+            .execute(
+                "INSERT OR IGNORE INTO response_stats
+                     (user_id, request_id, created_at, command, raw_pages, sent_pages,
+                      raw_bytes, sent_bytes, codec, truncated)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+                params![
+                    stat.user_id,
+                    stat.request_id.as_slice(),
+                    stat.created_at,
+                    stat.command,
+                    i64::from(stat.raw_pages),
+                    i64::from(stat.sent_pages),
+                    i64::from(stat.raw_bytes),
+                    i64::from(stat.sent_bytes),
+                    stat.codec,
+                    i64::from(u8::from(stat.truncated))
+                ],
+            )
+            .map_err(|error| StoreError::Write(error.to_string()))?;
+        Ok(())
+    }
+
+    #[cfg(test)]
+    pub fn response_stat_count(&self) -> Result<u32, StoreError> {
+        let connection = self.lock()?;
+        let count: i64 = connection
+            .query_row("SELECT COUNT(*) FROM response_stats", [], |row| row.get(0))
+            .map_err(|error| StoreError::Read(error.to_string()))?;
+        Ok(u32::try_from(count).unwrap_or(u32::MAX))
     }
 
     pub fn outbox_pages(
@@ -1697,6 +1785,15 @@ fn migrate(connection: &Connection) -> Result<(), StoreError> {
             .execute("ALTER TABLE users ADD COLUMN banned_at INTEGER", [])
             .map_err(|error| StoreError::Migration(error.to_string()))?;
     }
+    let sessions = table_columns(connection, "sessions")?;
+    if !sessions.iter().any(|column| column == "caps") {
+        connection
+            .execute(
+                "ALTER TABLE sessions ADD COLUMN caps INTEGER NOT NULL DEFAULT 0",
+                [],
+            )
+            .map_err(|error| StoreError::Migration(error.to_string()))?;
+    }
     Ok(())
 }
 
@@ -2404,6 +2501,110 @@ mod tests {
         assert_eq!(store.queued_outbox().unwrap().len(), 1);
         assert_eq!(store.dead_outbox().unwrap(), 0);
         assert_eq!(store.pending_outbox().unwrap(), 1);
+    }
+
+    #[test]
+    fn session_caps_default_to_zero_and_persist() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("zatboard.db");
+        let user;
+        {
+            let store = Store::open(&path).unwrap();
+            user = store.create_user("u1caps", "caps", false, 10).unwrap();
+            store.create_session([1; 32], user, 20, 1_000).unwrap();
+            assert_eq!(store.session_caps([1; 32]).unwrap(), 0);
+            store.set_session_caps([1; 32], 1).unwrap();
+        }
+        let store = Store::open(&path).unwrap();
+        assert_eq!(store.session_caps([1; 32]).unwrap(), 1);
+    }
+
+    #[test]
+    fn migrates_a_sessions_table_without_caps() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("old.db");
+        {
+            let connection = Connection::open(&path).unwrap();
+            connection
+                .execute_batch(
+                    "CREATE TABLE sessions (
+                        token_hash BLOB PRIMARY KEY,
+                        user_id INTEGER NOT NULL,
+                        created_at INTEGER NOT NULL,
+                        expires_at INTEGER NOT NULL,
+                        revoked_at INTEGER
+                    );",
+                )
+                .unwrap();
+        }
+        let store = Store::open(&path).unwrap();
+        let user = store
+            .create_user("u1oldcaps", "oldcaps", false, 10)
+            .unwrap();
+        store.create_session([2; 32], user, 20, 1_000).unwrap();
+        assert_eq!(store.session_caps([2; 32]).unwrap(), 0);
+    }
+
+    #[test]
+    fn records_response_stats_once_per_request() {
+        let (_dir, _path, store) = open();
+        let user = store.create_user("u1stats", "stats", false, 10).unwrap();
+        let request_id = [1u8; 16];
+        let stat = ResponseStat {
+            user_id: user,
+            request_id,
+            created_at: 20,
+            command: "ls",
+            raw_pages: 4,
+            sent_pages: 2,
+            raw_bytes: 1_000,
+            sent_bytes: 600,
+            codec: "deflate",
+            truncated: false,
+        };
+        store.record_response_stats(&stat).unwrap();
+        store
+            .record_response_stats(&ResponseStat {
+                raw_pages: 99,
+                codec: "raw",
+                ..stat.clone()
+            })
+            .unwrap();
+        let connection = store.lock().unwrap();
+        let (raw_pages, codec): (i64, String) = connection
+            .query_row(
+                "SELECT raw_pages, codec FROM response_stats
+                 WHERE user_id = ?1 AND request_id = ?2",
+                params![user, request_id.as_slice()],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!((raw_pages, codec.as_str()), (4, "deflate"));
+    }
+
+    #[test]
+    fn queue_response_skips_the_cache_when_asked() {
+        let (_dir, _path, store) = open();
+        let user = store.create_user("u1cache", "cache", false, 10).unwrap();
+        let pages = [PageText {
+            page: 1,
+            pages: 1,
+            text: "page".to_string(),
+        }];
+        store
+            .queue_response(user, [1; 16], &pages, 10, false)
+            .unwrap();
+        assert!(store.cached_response(user, [1; 16]).unwrap().is_none());
+        assert_eq!(store.outbox_pages(user, [1; 16]).unwrap().len(), 1);
+
+        store
+            .queue_response(user, [2; 16], &pages, 10, true)
+            .unwrap();
+        assert_eq!(
+            store.cached_response(user, [2; 16]).unwrap().as_deref(),
+            Some("page")
+        );
+        assert_eq!(store.outbox_pages(user, [2; 16]).unwrap().len(), 1);
     }
 
     #[test]

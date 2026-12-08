@@ -25,6 +25,7 @@ path = "src/lib.rs"
 [dependencies]
 async-trait = "0.1"
 base64 = "0.22"
+flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
 http = "1"
 rusqlite = { version = "0.29", features = ["bundled"] }
 lightwallet-protocol = "0.4"

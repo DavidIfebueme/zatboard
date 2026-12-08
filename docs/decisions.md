@@ -87,3 +87,15 @@ Batching links up to 16 replies in one transaction. The recipients are shielded,
 ## D16. Testnet finality default
 
 The testnet default finality depth is 1. The original 10 made a fresh join wait ten blocks before the coordinator would answer, while the client waited only five minutes. Mainnet stays at 6. An operator can raise the testnet value in `coordinator.conf` for a stricter reorg policy. D15 covers the batched-replies decision in the 0.3.0 feature.
+
+## D17. Response compression
+
+A compressed response page carries status 4 and a raw DEFLATE stream. The status byte is the codec identifier, so status 5 can mean Brotli later without a new envelope version. An old client fails cleanly with `InvalidStatus(4)`.
+
+Compression is opt-in per session. The client sends `Caps` tag 14 with bit 0 after login, fire and forget, because an old coordinator drops the tag and a wait would become a timeout. The coordinator stores the bit in `sessions.caps` and compresses only when `compression_enabled` is on. The flag defaults to false for the first release and flips only if the fee ledger shows a win.
+
+The coordinator truncates to 32 KiB before deflating, because a DEFLATE stream cannot be cut and still inflated. It then shrinks the char prefix until the compressed stream fits 16 pages. It falls back to raw unless the compressed page count is strictly less than the pre-truncation raw count.
+
+A compressed reply is not written to the `responses` cache. Replay serves the stored first-page envelope without rebuilding, so caching a compressed page would send status 4 to a session that never advertised the capability. A duplicate request rebuilds the reply instead.
+
+The client inflates with a 48 KiB output cap, requires the decoder to consume every input byte, and validates UTF-8. The cap bounds a decompression bomb. Rejected: a ratio-derived limit, which a small adversarial stream defeats.

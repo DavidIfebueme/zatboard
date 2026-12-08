@@ -497,7 +497,10 @@ lockout_seconds=3600
 balance_floor_zat=5000000
 max_monthly_fee_zat=0
 outbox_batch_size=16
+compression_enabled=false
 ```
+
+`compression_enabled` turns on response compression for sessions that advertise DEFLATE support. The default is false. A client sends the capability after login, and the coordinator stores it on the session. When the switch is off, every reply stays raw. Turn it on only after measuring the multi-page fraction and fee per reply with the fee ledger.
 
 `outbox_batch_size` sets how many reply pages one transaction carries. The default is 16. Set it to 1 to disable batching.
 
