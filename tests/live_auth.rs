@@ -202,6 +202,7 @@ async fn registers_authenticates_and_reports_whoami() {
             balance_floor_zat: 5_000_000,
             max_monthly_fee_zat: 0,
             outbox_batch_size: 16,
+            compression_enabled: false,
         },
     );
 

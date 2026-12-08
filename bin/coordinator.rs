@@ -216,6 +216,7 @@ async fn poll(args: &[String]) -> Result<(), String> {
             balance_floor_zat: config.balance_floor_zat,
             max_monthly_fee_zat: config.max_monthly_fee_zat,
             outbox_batch_size: config.outbox_batch_size as usize,
+            compression_enabled: false,
         },
     );
     let memos = ingest.poll().await.map_err(|error| error.to_string())?;

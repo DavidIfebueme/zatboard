@@ -1,12 +1,16 @@
 use std::collections::HashMap;
+use std::io::Write;
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
+
+use flate2::write::DeflateEncoder;
+use flate2::Compression;
 
 use crate::body::{Body, BodyError, Command, ErrorCode, Response};
 use crate::envelope::{Envelope, EnvelopeError, Flags, Kind};
 use crate::fs::{Fs, FsError};
-use crate::identity::{Identity, IdentityError};
-use crate::store::{OutboxPage, PageText, Store, StoreError, User};
+use crate::identity::{token_hash, Identity, IdentityError};
+use crate::store::{OutboxPage, PageText, ResponseStat, Store, StoreError, User};
 use crate::transport::{BatchItem, InboundMemo, MemoTransport, TransportError};
 use crate::wallet::parse_shielded_recipient;
 
@@ -16,6 +20,7 @@ const CHALLENGE_KEY: &str = "challenge";
 const ZERO_TOKEN: [u8; 16] = [0u8; 16];
 const PAGE_DATA_BYTES: usize = 342;
 const MAX_PAGES: usize = 16;
+const MAX_RESPONSE_BYTES: usize = 32_768;
 const TRUNCATION_MARKER: &str = "\n[truncated]";
 const MAX_ATTEMPTS: u32 = 5;
 const MAX_BATCH_ATTEMPTS: u32 = 5;
@@ -30,6 +35,17 @@ pub struct HandlerConfig {
     pub balance_floor_zat: u64,
     pub max_monthly_fee_zat: u64,
     pub outbox_batch_size: usize,
+    pub compression_enabled: bool,
+}
+
+struct BuiltPages {
+    pages: Vec<PageText>,
+    compressed: bool,
+    raw_pages: u32,
+    sent_pages: u32,
+    raw_bytes: u32,
+    sent_bytes: u32,
+    truncated: bool,
 }
 
 pub struct Handler {
@@ -296,6 +312,14 @@ impl Handler {
                 )
                 .await;
         }
+        if let Command::Caps { bits } = &command {
+            self.store
+                .set_session_caps(token_hash(envelope.token), *bits)?;
+            return Ok(());
+        }
+        let caps = self.store.session_caps(token_hash(envelope.token))?;
+        let compress = self.config.compression_enabled && caps & 1 != 0;
+        let label = command_label(&command);
         if let Some(cached) = self.store.cached_response(user.id, envelope.id)? {
             if self.store.outbox_pages(user.id, envelope.id)?.is_empty() {
                 let pages = vec![PageText {
@@ -351,8 +375,9 @@ impl Handler {
                 }
                 error(ErrorCode::Invalid, "invalid page")
             }
+            Command::Caps { .. } => return Ok(()),
         };
-        self.respond(&user, envelope.id, response, now)
+        self.respond(&user, envelope.id, response, compress, label, now)
     }
 
     fn record_failure(&self, subject: &str, now: i64) -> Result<(), HandlerError> {
@@ -370,10 +395,28 @@ impl Handler {
         user: &User,
         id: [u8; 16],
         response: Response,
+        compress: bool,
+        command: &str,
         now: i64,
     ) -> Result<(), HandlerError> {
-        let pages = build_pages(id, response)?;
-        self.store.queue_response(user.id, id, &pages, now, true)?;
+        let ok = matches!(response, Response::Ok { .. });
+        let built = build_pages(id, response, compress)?;
+        if ok {
+            self.store.record_response_stats(&ResponseStat {
+                user_id: user.id,
+                request_id: id,
+                created_at: now,
+                command,
+                raw_pages: built.raw_pages,
+                sent_pages: built.sent_pages,
+                raw_bytes: built.raw_bytes,
+                sent_bytes: built.sent_bytes,
+                codec: if built.compressed { "deflate" } else { "raw" },
+                truncated: built.truncated,
+            })?;
+        }
+        self.store
+            .queue_response(user.id, id, &built.pages, now, !built.compressed)?;
         Ok(())
     }
 
@@ -609,14 +652,14 @@ impl Handler {
         response: Response,
         now: i64,
     ) -> Result<(), HandlerError> {
-        let pages = build_pages(id, response)?;
+        let built = build_pages(id, response, false)?;
         match user {
             Some(user) => {
-                self.store.queue_pages(user.id, id, &pages, now)?;
+                self.store.queue_pages(user.id, id, &built.pages, now)?;
                 Ok(())
             }
             None => {
-                if let Some(first) = pages.first() {
+                if let Some(first) = built.pages.first() {
                     self.send_direct(to, first.text.as_bytes()).await?;
                 }
                 Ok(())
@@ -741,27 +784,112 @@ fn backoff_seconds(attempts: u32) -> i64 {
     (30 * (1 << exponent)).min(3600)
 }
 
-fn build_pages(id: [u8; 16], response: Response) -> Result<Vec<PageText>, HandlerError> {
-    match build_pages_inner(id, &response) {
-        Ok(pages) => Ok(pages),
-        Err(_) => build_pages_inner(id, &error(ErrorCode::Invalid, "response too large")),
+fn build_pages(
+    id: [u8; 16],
+    response: Response,
+    compress: bool,
+) -> Result<BuiltPages, HandlerError> {
+    match build_pages_inner(id, &response, compress) {
+        Ok(built) => Ok(built),
+        Err(_) => build_pages_inner(id, &error(ErrorCode::Invalid, "response too large"), false),
     }
 }
 
-fn build_pages_inner(id: [u8; 16], response: &Response) -> Result<Vec<PageText>, HandlerError> {
-    let chunks = match response {
-        Response::Ok { data } => split_pages(data),
-        _ => vec![String::new()],
-    };
-    let pages = chunks.len() as u8;
-    let mut result = Vec::with_capacity(chunks.len());
-    for (index, chunk) in chunks.iter().enumerate() {
-        let payload = match response {
-            Response::Ok { .. } => Response::Ok {
+fn build_pages_inner(
+    id: [u8; 16],
+    response: &Response,
+    compress: bool,
+) -> Result<BuiltPages, HandlerError> {
+    match response {
+        Response::Ok { data } => build_ok_pages(id, data, compress),
+        other => {
+            let payloads = [other.clone()];
+            Ok(BuiltPages {
+                pages: encode_pages(id, &payloads)?,
+                compressed: false,
+                raw_pages: 1,
+                sent_pages: 1,
+                raw_bytes: 0,
+                sent_bytes: 0,
+                truncated: false,
+            })
+        }
+    }
+}
+
+fn build_ok_pages(id: [u8; 16], data: &str, compress: bool) -> Result<BuiltPages, HandlerError> {
+    let raw_pages = page_count(data.len());
+    if !compress {
+        let (chunks, truncated) = split_pages(data);
+        let payloads: Vec<Response> = chunks
+            .iter()
+            .map(|chunk| Response::Ok {
                 data: chunk.clone(),
-            },
-            other => other.clone(),
-        };
+            })
+            .collect();
+        return Ok(BuiltPages {
+            pages: encode_pages(id, &payloads)?,
+            compressed: false,
+            raw_pages,
+            sent_pages: payloads.len() as u32,
+            raw_bytes: data.len() as u32,
+            sent_bytes: chunks.iter().map(|chunk| chunk.len() as u32).sum(),
+            truncated,
+        });
+    }
+
+    let (prefix, mut truncated) = truncate_to(data, MAX_RESPONSE_BYTES);
+    let mut text = prefix.to_string();
+    if truncated {
+        text.push_str(TRUNCATION_MARKER);
+    }
+    let mut compressed = deflate(text.as_bytes());
+    let mut pages = page_count(compressed.len());
+    if pages > MAX_PAGES as u32 {
+        truncated = true;
+        let mut low = 0;
+        let mut high = prefix.len();
+        while high - low > 1 {
+            let middle = (low + high) / 2;
+            let (candidate, _) = truncate_to(prefix, middle);
+            let mut candidate_text = candidate.to_string();
+            candidate_text.push_str(TRUNCATION_MARKER);
+            if page_count(deflate(candidate_text.as_bytes()).len()) <= MAX_PAGES as u32 {
+                low = middle;
+            } else {
+                high = middle;
+            }
+        }
+        let (candidate, _) = truncate_to(prefix, low);
+        text = candidate.to_string();
+        text.push_str(TRUNCATION_MARKER);
+        compressed = deflate(text.as_bytes());
+        pages = page_count(compressed.len());
+    }
+    if pages >= raw_pages {
+        return build_ok_pages(id, data, false);
+    }
+    let payloads: Vec<Response> = compressed
+        .chunks(PAGE_DATA_BYTES)
+        .map(|chunk| Response::Compressed {
+            data: chunk.to_vec(),
+        })
+        .collect();
+    Ok(BuiltPages {
+        pages: encode_pages(id, &payloads)?,
+        compressed: true,
+        raw_pages,
+        sent_pages: payloads.len() as u32,
+        raw_bytes: data.len() as u32,
+        sent_bytes: compressed.len() as u32,
+        truncated,
+    })
+}
+
+fn encode_pages(id: [u8; 16], payloads: &[Response]) -> Result<Vec<PageText>, HandlerError> {
+    let pages = payloads.len() as u8;
+    let mut result = Vec::with_capacity(payloads.len());
+    for (index, payload) in payloads.iter().enumerate() {
         let page = index as u8 + 1;
         let envelope = Envelope {
             kind: Kind::Response,
@@ -770,7 +898,7 @@ fn build_pages_inner(id: [u8; 16], response: &Response) -> Result<Vec<PageText>,
             token: ZERO_TOKEN,
             page,
             pages,
-            body: Body::Response(payload).encode()?,
+            body: Body::Response(payload.clone()).encode()?,
         };
         result.push(PageText {
             page,
@@ -781,7 +909,30 @@ fn build_pages_inner(id: [u8; 16], response: &Response) -> Result<Vec<PageText>,
     Ok(result)
 }
 
-fn split_pages(data: &str) -> Vec<String> {
+fn page_count(bytes: usize) -> u32 {
+    bytes.div_ceil(PAGE_DATA_BYTES) as u32
+}
+
+fn truncate_to(data: &str, max: usize) -> (&str, bool) {
+    if data.len() <= max {
+        return (data, false);
+    }
+    let mut end = max;
+    while !data.is_char_boundary(end) {
+        end -= 1;
+    }
+    (&data[..end], true)
+}
+
+fn deflate(data: &[u8]) -> Vec<u8> {
+    let mut encoder = DeflateEncoder::new(Vec::new(), Compression::new(6));
+    encoder
+        .write_all(data)
+        .expect("writing to a Vec cannot fail");
+    encoder.finish().expect("writing to a Vec cannot fail")
+}
+
+fn split_pages(data: &str) -> (Vec<String>, bool) {
     let mut chunks: Vec<String> = Vec::new();
     let mut current = String::new();
     let mut current_len = 0;
@@ -800,22 +951,43 @@ fn split_pages(data: &str) -> Vec<String> {
     if chunks.is_empty() {
         chunks.push(String::new());
     }
+    let mut truncated = false;
     if chunks.len() > MAX_PAGES {
         chunks.truncate(MAX_PAGES);
+        truncated = true;
         if let Some(last) = chunks.last_mut() {
             let keep = PAGE_DATA_BYTES - TRUNCATION_MARKER.len();
-            let mut truncated = String::new();
+            let mut marker = String::new();
             for character in last.chars() {
-                if truncated.len() + character.len_utf8() > keep {
+                if marker.len() + character.len_utf8() > keep {
                     break;
                 }
-                truncated.push(character);
+                marker.push(character);
             }
-            truncated.push_str(TRUNCATION_MARKER);
-            *last = truncated;
+            marker.push_str(TRUNCATION_MARKER);
+            *last = marker;
         }
     }
-    chunks
+    (chunks, truncated)
+}
+
+fn command_label(command: &Command) -> &'static str {
+    match command {
+        Command::Ls { .. } => "ls",
+        Command::Cat { .. } => "cat",
+        Command::Mkdir { .. } => "mkdir",
+        Command::Write { .. } => "write",
+        Command::Rm { .. } => "rm",
+        Command::Chat { .. } => "chat",
+        Command::History { .. } => "history",
+        Command::Chmod { .. } => "chmod",
+        Command::Grant { .. } => "grant",
+        Command::Revoke { .. } => "revoke",
+        Command::Page { .. } => "page",
+        Command::Whoami => "whoami",
+        Command::Logout => "logout",
+        Command::Caps { .. } => "caps",
+    }
 }
 
 fn fs_response(result: Result<String, FsError>) -> Response {
@@ -1092,6 +1264,7 @@ mod tests {
             balance_floor_zat: 0,
             max_monthly_fee_zat: 0,
             outbox_batch_size: 16,
+            compression_enabled: false,
         }
     }
 
@@ -1210,6 +1383,64 @@ mod tests {
             .collect();
         pages.sort_by_key(|page| page.0);
         pages
+    }
+
+    fn page_responses(sent: &[SentMemo], id: [u8; 16]) -> Vec<Response> {
+        let mut pages: Vec<(u8, Response)> = sent
+            .iter()
+            .filter_map(|memo| {
+                let envelope = Envelope::decode(&text(memo)).ok()?;
+                if envelope.id != id {
+                    return None;
+                }
+                let Body::Response(response) = Body::decode(&envelope.body).ok()? else {
+                    return None;
+                };
+                Some((envelope.page, response))
+            })
+            .collect();
+        pages.sort_by_key(|(page, _)| *page);
+        pages.into_iter().map(|(_, response)| response).collect()
+    }
+
+    fn inflate_responses(responses: &[Response]) -> String {
+        use std::io::Read;
+        let mut bytes = Vec::new();
+        for response in responses {
+            let Response::Compressed { data } = response else {
+                panic!("expected a compressed page");
+            };
+            bytes.extend_from_slice(data);
+        }
+        let mut decoder = flate2::read::DeflateDecoder::new(bytes.as_slice());
+        let mut text = String::new();
+        decoder.read_to_string(&mut text).unwrap();
+        text
+    }
+
+    fn compressed_page_text(built: &BuiltPages) -> String {
+        let responses: Vec<Response> = built
+            .pages
+            .iter()
+            .map(|page| {
+                let envelope = Envelope::decode(&page.text).unwrap();
+                let Body::Response(response) = Body::decode(&envelope.body).unwrap() else {
+                    panic!("expected a response page");
+                };
+                response
+            })
+            .collect();
+        inflate_responses(&responses)
+    }
+
+    fn high_entropy(length: usize) -> String {
+        let mut seed = 7u32;
+        (0..length)
+            .map(|_| {
+                seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                char::from(b'!' + (seed % 94) as u8)
+            })
+            .collect()
     }
 
     async fn fill_board(fixture: &Fixture, token: [u8; 16]) {
@@ -1642,9 +1873,10 @@ mod tests {
             Response::Ok {
                 data: "cached".to_string(),
             },
+            false,
         )
         .unwrap();
-        let cached = cached[0].text.clone();
+        let cached = cached.pages[0].text.clone();
         fixture
             .store
             .cache_response(user.id, [8; 16], &cached, 2_000)
@@ -2192,8 +2424,9 @@ mod tests {
     #[test]
     fn an_oversized_payload_is_capped_with_a_marker() {
         let data = "y".repeat(20_000);
-        let chunks = split_pages(&data);
+        let (chunks, truncated) = split_pages(&data);
         assert_eq!(chunks.len(), MAX_PAGES);
+        assert!(truncated);
         assert!(chunks.last().unwrap().ends_with(TRUNCATION_MARKER));
         assert!(chunks.iter().all(|chunk| chunk.len() <= PAGE_DATA_BYTES));
     }
@@ -2201,7 +2434,8 @@ mod tests {
     #[test]
     fn paging_splits_on_character_boundaries() {
         let data = "é".repeat(400);
-        let chunks = split_pages(&data);
+        let (chunks, truncated) = split_pages(&data);
+        assert!(!truncated);
         assert!(chunks.len() > 1);
         assert!(chunks.iter().all(|chunk| chunk.len() <= PAGE_DATA_BYTES));
         assert_eq!(chunks.concat(), data);
@@ -2252,11 +2486,246 @@ mod tests {
     #[test]
     fn a_five_kilobyte_payload_survives_paging() {
         let data = "x".repeat(5_000);
-        let chunks = split_pages(&data);
+        let (chunks, truncated) = split_pages(&data);
+        assert!(!truncated);
         assert!(chunks.len() > 1);
         assert!(chunks.len() <= MAX_PAGES);
         assert!(chunks.iter().all(|chunk| chunk.len() <= PAGE_DATA_BYTES));
         assert_eq!(chunks.concat(), data);
+    }
+
+    #[test]
+    fn compressible_text_yields_fewer_pages() {
+        let data = "the quick brown fox jumps over the lazy dog. ".repeat(400);
+        let raw = build_ok_pages([1; 16], &data, false).unwrap();
+        let compressed = build_ok_pages([1; 16], &data, true).unwrap();
+        assert!(compressed.compressed);
+        assert!(compressed.sent_pages < raw.sent_pages);
+        assert_eq!(compressed.raw_pages, raw.raw_pages);
+    }
+
+    #[test]
+    fn incompressible_data_falls_back_to_raw() {
+        let data = high_entropy(500);
+        let built = build_ok_pages([2; 16], &data, true).unwrap();
+        assert!(!built.compressed);
+        for page in &built.pages {
+            let envelope = Envelope::decode(&page.text).unwrap();
+            assert!(matches!(
+                Body::decode(&envelope.body).unwrap(),
+                Body::Response(Response::Ok { .. })
+            ));
+        }
+    }
+
+    #[test]
+    fn a_twenty_page_raw_response_that_fits_sixteen_compressed_stays_compressed() {
+        let target = 20 * PAGE_DATA_BYTES;
+        let noise = high_entropy(target);
+        let mut chosen = None;
+        for prefix in 0..=target {
+            let mut bytes = Vec::with_capacity(target);
+            bytes.resize(prefix, b'a');
+            bytes.extend_from_slice(&noise.as_bytes()[prefix..]);
+            if page_count(deflate(&bytes).len()) == 16 {
+                chosen = Some(String::from_utf8(bytes).unwrap());
+                break;
+            }
+        }
+        let data = chosen.expect("found a twenty-page payload that compresses to sixteen");
+        let raw = build_ok_pages([3; 16], &data, false).unwrap();
+        let compressed = build_ok_pages([3; 16], &data, true).unwrap();
+        assert_eq!(raw.raw_pages, 20);
+        assert!(compressed.compressed);
+        assert_eq!(compressed.sent_pages, 16);
+    }
+
+    #[test]
+    fn sixteen_pages_fit_and_seventeen_truncate() {
+        let (exact, truncated) = split_pages(&"x".repeat(16 * PAGE_DATA_BYTES));
+        assert_eq!(exact.len(), 16);
+        assert!(!truncated);
+
+        let (over, truncated) = split_pages(&"x".repeat(17 * PAGE_DATA_BYTES));
+        assert_eq!(over.len(), 16);
+        assert!(truncated);
+        assert!(over.last().unwrap().ends_with(TRUNCATION_MARKER));
+
+        let built = build_ok_pages([4; 16], &high_entropy(30_000), true).unwrap();
+        assert!(built.compressed);
+        assert!(built.sent_pages <= 16);
+        assert!(built.truncated);
+        assert!(built.raw_pages > 16);
+    }
+
+    #[test]
+    fn a_response_over_32_kib_truncates_before_compression() {
+        let data = "a".repeat(MAX_RESPONSE_BYTES + 1_000);
+        let built = build_ok_pages([5; 16], &data, true).unwrap();
+        assert!(built.compressed);
+        assert!(built.truncated);
+        let text = compressed_page_text(&built);
+        assert!(text.ends_with(TRUNCATION_MARKER));
+        assert!(text.len() <= MAX_RESPONSE_BYTES + TRUNCATION_MARKER.len());
+    }
+
+    #[test]
+    fn a_compressed_response_is_not_cached_but_a_raw_one_is() {
+        let fixture = Fixture::new(HandlerConfig {
+            compression_enabled: true,
+            ..config()
+        });
+        let (user, _) = session(&fixture, ALICE, "alice");
+        let id = [50; 16];
+        fixture
+            .handler
+            .respond(
+                &user,
+                id,
+                Response::Ok {
+                    data: "abc".repeat(2_000),
+                },
+                true,
+                "cat",
+                2_000,
+            )
+            .unwrap();
+        assert!(fixture
+            .store
+            .cached_response(user.id, id)
+            .unwrap()
+            .is_none());
+        assert!(!fixture.store.outbox_pages(user.id, id).unwrap().is_empty());
+
+        let raw = [51; 16];
+        fixture
+            .handler
+            .respond(
+                &user,
+                raw,
+                Response::Ok {
+                    data: "raw".to_string(),
+                },
+                false,
+                "cat",
+                2_000,
+            )
+            .unwrap();
+        assert!(fixture
+            .store
+            .cached_response(user.id, raw)
+            .unwrap()
+            .is_some());
+    }
+
+    #[tokio::test]
+    async fn response_stats_ignore_errors_and_replays() {
+        let fixture = Fixture::new(config());
+        board(&fixture);
+        let (_, token) = session(&fixture, ALICE, "alice");
+        deliver(
+            &fixture,
+            token,
+            [52; 16],
+            Command::Ls {
+                path: "/board".to_string(),
+            },
+        )
+        .await;
+        assert_eq!(fixture.store.response_stat_count().unwrap(), 1);
+        deliver(
+            &fixture,
+            token,
+            [53; 16],
+            Command::Cat {
+                path: "/board/missing".to_string(),
+            },
+        )
+        .await;
+        assert_eq!(fixture.store.response_stat_count().unwrap(), 1);
+        deliver(
+            &fixture,
+            token,
+            [52; 16],
+            Command::Ls {
+                path: "/board".to_string(),
+            },
+        )
+        .await;
+        assert_eq!(fixture.store.response_stat_count().unwrap(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_capped_session_gets_compressed_pages_and_an_uncapped_one_stays_raw() {
+        let fixture = Fixture::new(HandlerConfig {
+            hourly_command_limit: 500,
+            compression_enabled: true,
+            ..config()
+        });
+        board(&fixture);
+        let (_, alice) = session(&fixture, ALICE, "alice");
+        let (_, bob) = session(&fixture, BOB, "bob");
+        fixture
+            .store
+            .set_session_caps(token_hash(alice), 1)
+            .unwrap();
+        let body = "z".repeat(42);
+        for index in 0..24u8 {
+            run(
+                &fixture,
+                alice,
+                [100 + index; 16],
+                Command::Chat {
+                    path: "/board".to_string(),
+                    text: format!("{body}{index:02}"),
+                },
+            )
+            .await;
+        }
+        let capped = [70; 16];
+        deliver(
+            &fixture,
+            alice,
+            capped,
+            Command::History {
+                path: "/board".to_string(),
+                limit: 200,
+                before: None,
+            },
+        )
+        .await;
+        let plain = [71; 16];
+        deliver(
+            &fixture,
+            bob,
+            plain,
+            Command::History {
+                path: "/board".to_string(),
+                limit: 200,
+                before: None,
+            },
+        )
+        .await;
+        fixture.handler.flush_outbox().await.unwrap();
+
+        let sent = fixture.sent().await;
+        let compressed = page_responses(&sent, capped);
+        let raw = page_responses(&sent, plain);
+        assert!(!compressed.is_empty());
+        assert!(compressed
+            .iter()
+            .all(|response| matches!(response, Response::Compressed { .. })));
+        assert!(raw
+            .iter()
+            .all(|response| matches!(response, Response::Ok { .. })));
+        let raw_text: String = raw
+            .iter()
+            .map(|response| match response {
+                Response::Ok { data } => data.as_str(),
+                other => panic!("expected a raw page, got {other:?}"),
+            })
+            .collect();
+        assert_eq!(inflate_responses(&compressed), raw_text);
     }
 
     #[tokio::test]

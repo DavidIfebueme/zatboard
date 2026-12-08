@@ -75,6 +75,9 @@ pub enum Command {
     },
     Whoami,
     Logout,
+    Caps {
+        bits: u8,
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -299,6 +302,10 @@ impl Command {
             }
             Command::Whoami => writer.put_u8(12),
             Command::Logout => writer.put_u8(13),
+            Command::Caps { bits } => {
+                writer.put_u8(14);
+                writer.put_u8(*bits);
+            }
         }
         Ok(())
     }
@@ -381,6 +388,9 @@ impl Command {
             }
             12 => Ok(Command::Whoami),
             13 => Ok(Command::Logout),
+            14 => Ok(Command::Caps {
+                bits: reader.take_u8()?,
+            }),
             other => Err(BodyError::UnknownCommand(other)),
         }
     }
@@ -653,6 +663,7 @@ mod tests {
             }),
             Body::Command(Command::Whoami),
             Body::Command(Command::Logout),
+            Body::Command(Command::Caps { bits: 1 }),
             Body::Response(Response::Ok {
                 data: "done".to_string(),
             }),

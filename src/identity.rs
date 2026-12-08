@@ -107,12 +107,12 @@ impl Identity {
 
     pub fn verify_token(&self, token: [u8; 16], now: i64) -> Result<User, IdentityError> {
         self.store
-            .session_user(hash_bytes(&token), now)?
+            .session_user(token_hash(token), now)?
             .ok_or(IdentityError::Unauthorized)
     }
 
     pub fn revoke(&self, token: [u8; 16], now: i64) -> Result<(), IdentityError> {
-        self.store.revoke_session(hash_bytes(&token), now)?;
+        self.store.revoke_session(token_hash(token), now)?;
         Ok(())
     }
 
@@ -177,6 +177,10 @@ pub fn validate_display_name(name: &str) -> Result<(), IdentityError> {
         return Err(IdentityError::InvalidName);
     }
     Ok(())
+}
+
+pub fn token_hash(token: [u8; 16]) -> [u8; 32] {
+    hash_bytes(&token)
 }
 
 fn hash_bytes(bytes: &[u8]) -> [u8; 32] {
