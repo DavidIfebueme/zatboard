@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::time::Duration;
 
@@ -18,7 +18,7 @@ use zingolib::netutils::{GrpcIndexer, Indexer};
 use zingolib::perspective::value_transfer::ValueTransferKind;
 use zip32::AccountId;
 
-use crate::transport::{BatchItem, InboundMemo, MemoTransport, TransportError, TxId};
+use crate::transport::{BatchItem, InboundMemo, MemoTransport, SentFee, TransportError, TxId};
 use crate::wallet::secure_wallet;
 
 const SYNC_TIMEOUT: Duration = Duration::from_secs(300);
@@ -209,6 +209,36 @@ impl MemoTransport for ZingolibTransport {
 
     fn indexer_protocol(&self) -> Option<String> {
         Some(self.protocol.clone())
+    }
+
+    async fn sent_fees_since(&self, since: i64) -> Result<Vec<SentFee>, TransportError> {
+        let transfers = self
+            .client
+            .lock()
+            .await
+            .value_transfers(false)
+            .await
+            .map_err(|error| TransportError::Indexer(error.to_string()))?;
+        let mut seen = HashSet::new();
+        let mut fees = Vec::new();
+        for transfer in transfers.iter() {
+            if !matches!(transfer.kind, ValueTransferKind::Sent(_)) {
+                continue;
+            }
+            let at = i64::from(transfer.datetime);
+            if at < since {
+                continue;
+            }
+            let Some(fee_zat) = transfer.transaction_fee else {
+                continue;
+            };
+            let txid = transfer.txid.to_string();
+            if !seen.insert(txid.clone()) {
+                continue;
+            }
+            fees.push(SentFee { txid, fee_zat, at });
+        }
+        Ok(fees)
     }
 
     async fn send(&self, to: &str, memo: &[u8]) -> Result<TxId, TransportError> {
