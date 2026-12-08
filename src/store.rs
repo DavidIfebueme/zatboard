@@ -124,6 +124,15 @@ CREATE TABLE IF NOT EXISTS chats (
     created_at INTEGER NOT NULL
 );
 CREATE INDEX IF NOT EXISTS chats_node_created ON chats (node_id, created_at, id);
+CREATE TABLE IF NOT EXISTS spends (
+    txid TEXT PRIMARY KEY,
+    created_at INTEGER NOT NULL,
+    pages INTEGER NOT NULL,
+    fee_est_zat INTEGER NOT NULL,
+    fee_actual_zat INTEGER,
+    reason TEXT NOT NULL DEFAULT 'outbox'
+);
+CREATE INDEX IF NOT EXISTS spends_created ON spends (created_at);
 ";
 
 const USER_COLUMNS: &str = "id, reply_ua, display_name, is_admin, status, banned_at";
@@ -259,6 +268,16 @@ pub struct OutboxPage {
     pub pages: u8,
     pub attempts: u32,
     pub text: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Spend {
+    pub txid: String,
+    pub created_at: i64,
+    pub pages: u32,
+    pub fee_est_zat: u64,
+    pub fee_actual_zat: Option<u64>,
+    pub reason: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -912,31 +931,94 @@ impl Store {
         Ok(updated == 1)
     }
 
-    pub fn mark_sent_many(&self, ids: &[i64], txid: &str) -> Result<(), StoreError> {
-        if ids.is_empty() {
-            return Ok(());
+    pub fn record_sent_batch(
+        &self,
+        ids: &[i64],
+        txids: &[String],
+        fee_est_zat: u64,
+        pages: u32,
+        reason: &str,
+        now: i64,
+    ) -> Result<(), StoreError> {
+        let mut connection = self.lock()?;
+        let transaction = connection
+            .transaction()
+            .map_err(|error| StoreError::Write(error.to_string()))?;
+        if let Some(first) = txids.first() {
+            mark_sent_in(&transaction, ids, first)?;
         }
+        for (index, txid) in txids.iter().enumerate() {
+            let attributed_pages = if index == 0 { i64::from(pages) } else { 0 };
+            let attributed_fee = if index == 0 { fee_est_zat } else { 0 };
+            transaction
+                .execute(
+                    "INSERT OR IGNORE INTO spends
+                         (txid, created_at, pages, fee_est_zat, fee_actual_zat, reason)
+                     VALUES (?1, ?2, ?3, ?4, NULL, ?5)",
+                    params![txid, now, attributed_pages, attributed_fee, reason],
+                )
+                .map_err(|error| StoreError::Write(error.to_string()))?;
+        }
+        transaction
+            .commit()
+            .map_err(|error| StoreError::Write(error.to_string()))
+    }
+
+    pub fn unreconciled_spends(&self, since: i64) -> Result<Vec<Spend>, StoreError> {
         let connection = self.lock()?;
-        let sql = format!(
-            "UPDATE outbox
-             SET status = 'sent', attempts = attempts + 1, sent_at = ?{}, txid = ?{}
-             WHERE id IN ({})",
-            ids.len() + 1,
-            ids.len() + 2,
-            placeholders(ids.len())
-        );
-        let mut values: Vec<&dyn rusqlite::ToSql> = Vec::with_capacity(ids.len() + 2);
-        for id in ids {
-            values.push(id);
+        let mut statement = connection
+            .prepare(
+                "SELECT txid, created_at, pages, fee_est_zat, fee_actual_zat, reason
+                 FROM spends
+                 WHERE fee_actual_zat IS NULL AND created_at >= ?1
+                 ORDER BY created_at",
+            )
+            .map_err(|error| StoreError::Read(error.to_string()))?;
+        let rows = statement
+            .query_map(params![since], spend_from_row)
+            .map_err(|error| StoreError::Read(error.to_string()))?;
+        let mut spends = Vec::new();
+        for row in rows {
+            spends.push(row.map_err(|error| StoreError::Read(error.to_string()))?);
         }
-        let sent_at = now();
-        let txid = txid.to_string();
-        values.push(&sent_at);
-        values.push(&txid);
+        Ok(spends)
+    }
+
+    pub fn set_spend_actual(&self, txid: &str, fee_zat: u64) -> Result<(), StoreError> {
+        let connection = self.lock()?;
         connection
-            .execute(&sql, values.as_slice())
+            .execute(
+                "UPDATE spends SET fee_actual_zat = ?2 WHERE txid = ?1",
+                params![txid, fee_zat],
+            )
             .map_err(|error| StoreError::Write(error.to_string()))?;
         Ok(())
+    }
+
+    pub fn month_spend(&self, month_start: i64) -> Result<u64, StoreError> {
+        let connection = self.lock()?;
+        let total: i64 = connection
+            .query_row(
+                "SELECT coalesce(sum(coalesce(fee_actual_zat, fee_est_zat)), 0)
+                 FROM spends
+                 WHERE created_at >= ?1",
+                params![month_start],
+                |row| row.get(0),
+            )
+            .map_err(|error| StoreError::Read(error.to_string()))?;
+        Ok(u64::try_from(total).unwrap_or(0))
+    }
+
+    pub fn mark_fee_alert(&self, month_key: i64) -> Result<bool, StoreError> {
+        let connection = self.lock()?;
+        let inserted = connection
+            .execute(
+                "INSERT OR IGNORE INTO limits (key, window, count)
+                 VALUES ('fee_ceiling_alert', ?1, 1)",
+                params![month_key],
+            )
+            .map_err(|error| StoreError::Write(error.to_string()))?;
+        Ok(inserted == 1)
     }
 
     pub fn record_attempt_many(&self, ids: &[i64], backoff_seconds: i64) -> Result<(), StoreError> {
@@ -1422,6 +1504,35 @@ fn placeholders(count: usize) -> String {
         .join(",")
 }
 
+fn mark_sent_in(
+    transaction: &rusqlite::Transaction<'_>,
+    ids: &[i64],
+    txid: &str,
+) -> Result<(), StoreError> {
+    if ids.is_empty() {
+        return Ok(());
+    }
+    let sql = format!(
+        "UPDATE outbox
+         SET status = 'sent', attempts = attempts + 1, sent_at = ?{}, txid = ?{}
+         WHERE id IN ({})",
+        ids.len() + 1,
+        ids.len() + 2,
+        placeholders(ids.len())
+    );
+    let mut values: Vec<&dyn rusqlite::ToSql> = Vec::with_capacity(ids.len() + 2);
+    for id in ids {
+        values.push(id);
+    }
+    let sent_at = now();
+    values.push(&sent_at);
+    values.push(&txid);
+    transaction
+        .execute(&sql, values.as_slice())
+        .map_err(|error| StoreError::Write(error.to_string()))?;
+    Ok(())
+}
+
 fn outbox_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<OutboxPage> {
     let request_id: Vec<u8> = row.get(2)?;
     let request_id = request_id.as_slice().try_into().map_err(|_| {
@@ -1435,6 +1546,19 @@ fn outbox_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<OutboxPage> {
         pages: u8::try_from(row.get::<_, i64>(4)?).unwrap_or(u8::MAX),
         attempts: u32::try_from(row.get::<_, i64>(5)?).unwrap_or(u32::MAX),
         text: row.get(6)?,
+    })
+}
+
+fn spend_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Spend> {
+    Ok(Spend {
+        txid: row.get(0)?,
+        created_at: row.get(1)?,
+        pages: u32::try_from(row.get::<_, i64>(2)?).unwrap_or(u32::MAX),
+        fee_est_zat: u64::try_from(row.get::<_, i64>(3)?).unwrap_or(0),
+        fee_actual_zat: row
+            .get::<_, Option<i64>>(4)?
+            .and_then(|fee| u64::try_from(fee).ok()),
+        reason: row.get(5)?,
     })
 }
 
@@ -2127,7 +2251,9 @@ mod tests {
         let queued = store.queued_outbox_batch(16).unwrap();
         assert_eq!(queued.len(), 2);
         let ids: Vec<i64> = queued.iter().map(|page| page.id).collect();
-        store.mark_sent_many(&ids, "tx-batch").unwrap();
+        store
+            .record_sent_batch(&ids, &["tx-batch".to_string()], 0, 2, "outbox", 10)
+            .unwrap();
         assert!(store.queued_outbox().unwrap().is_empty());
         assert_eq!(store.pending_outbox().unwrap(), 0);
         let txid: String = store
@@ -2138,6 +2264,125 @@ mod tests {
             })
             .unwrap();
         assert_eq!(txid, "tx-batch");
+    }
+
+    #[test]
+    fn record_sent_batch_marks_pages_and_records_a_spend() {
+        let (_dir, _path, store) = open();
+        let user = store.create_user("u1alice", "alice", false, 10).unwrap();
+        let pages = [
+            PageText {
+                page: 1,
+                pages: 2,
+                text: "one".to_string(),
+            },
+            PageText {
+                page: 2,
+                pages: 2,
+                text: "two".to_string(),
+            },
+        ];
+        store.queue_pages(user, [4; 16], &pages, 10).unwrap();
+        let ids: Vec<i64> = store
+            .queued_outbox_batch(16)
+            .unwrap()
+            .iter()
+            .map(|page| page.id)
+            .collect();
+        store
+            .record_sent_batch(&ids, &["tx-batch".to_string()], 20_000, 2, "outbox", 100)
+            .unwrap();
+
+        assert_eq!(store.pending_outbox().unwrap(), 0);
+        let spends = store.unreconciled_spends(0).unwrap();
+        assert_eq!(spends.len(), 1);
+        assert_eq!(spends[0].txid, "tx-batch");
+        assert_eq!(spends[0].created_at, 100);
+        assert_eq!(spends[0].pages, 2);
+        assert_eq!(spends[0].fee_est_zat, 20_000);
+        assert_eq!(spends[0].fee_actual_zat, None);
+        assert_eq!(spends[0].reason, "outbox");
+        let txid: String = store
+            .lock()
+            .unwrap()
+            .query_row("SELECT txid FROM outbox WHERE id = ?1", [ids[0]], |row| {
+                row.get(0)
+            })
+            .unwrap();
+        assert_eq!(txid, "tx-batch");
+    }
+
+    #[test]
+    fn a_multi_transaction_batch_records_one_spend_per_txid() {
+        let (_dir, _path, store) = open();
+        let user = store.create_user("u1alice", "alice", false, 10).unwrap();
+        let pages = [
+            PageText {
+                page: 1,
+                pages: 2,
+                text: "one".to_string(),
+            },
+            PageText {
+                page: 2,
+                pages: 2,
+                text: "two".to_string(),
+            },
+        ];
+        store.queue_pages(user, [5; 16], &pages, 10).unwrap();
+        let ids: Vec<i64> = store
+            .queued_outbox_batch(16)
+            .unwrap()
+            .iter()
+            .map(|page| page.id)
+            .collect();
+        store
+            .record_sent_batch(
+                &ids,
+                &["tx-a".to_string(), "tx-b".to_string()],
+                20_000,
+                2,
+                "outbox",
+                100,
+            )
+            .unwrap();
+
+        let spends = store.unreconciled_spends(0).unwrap();
+        assert_eq!(spends.len(), 2);
+        assert_eq!(spends[0].pages, 2);
+        assert_eq!(spends[1].pages, 0);
+        assert_eq!(spends[0].fee_est_zat, 20_000);
+        assert_eq!(spends[1].fee_est_zat, 0);
+        let txid: String = store
+            .lock()
+            .unwrap()
+            .query_row("SELECT txid FROM outbox WHERE id = ?1", [ids[0]], |row| {
+                row.get(0)
+            })
+            .unwrap();
+        assert_eq!(txid, "tx-a");
+    }
+
+    #[test]
+    fn month_spend_prefers_the_actual_fee() {
+        let (_dir, _path, store) = open();
+        store
+            .record_sent_batch(&[], &["tx-est".to_string()], 20_000, 1, "outbox", 100)
+            .unwrap();
+        store
+            .record_sent_batch(&[], &["tx-actual".to_string()], 20_000, 1, "outbox", 100)
+            .unwrap();
+        store.set_spend_actual("tx-actual", 15_000).unwrap();
+
+        assert_eq!(store.month_spend(100).unwrap(), 35_000);
+        assert_eq!(store.month_spend(101).unwrap(), 0);
+    }
+
+    #[test]
+    fn mark_fee_alert_fires_once_per_month() {
+        let (_dir, _path, store) = open();
+        assert!(store.mark_fee_alert(202_312).unwrap());
+        assert!(!store.mark_fee_alert(202_312).unwrap());
+        assert!(store.mark_fee_alert(202_401).unwrap());
     }
 
     #[test]

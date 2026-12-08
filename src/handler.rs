@@ -1,4 +1,6 @@
+use std::collections::HashMap;
 use std::sync::Arc;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::body::{Body, BodyError, Command, ErrorCode, Response};
 use crate::envelope::{Envelope, EnvelopeError, Flags, Kind};
@@ -26,6 +28,7 @@ pub struct HandlerConfig {
     pub failed_attempt_limit: u32,
     pub lockout_seconds: i64,
     pub balance_floor_zat: u64,
+    pub max_monthly_fee_zat: u64,
     pub outbox_batch_size: usize,
 }
 
@@ -377,21 +380,39 @@ impl Handler {
     pub async fn flush_outbox(&self) -> Result<OutboxReport, HandlerError> {
         let mut report = OutboxReport::default();
         let floor = self.config.balance_floor_zat;
+        let ceiling = self.config.max_monthly_fee_zat;
+        let (mut month_start, _) = utc_month_bounds(now());
         let batch_size = self.config.outbox_batch_size.max(1);
         loop {
             let pages = self.store.queued_outbox_batch(batch_size)?;
             if pages.is_empty() {
                 break;
             }
-            if floor > 0 {
-                let estimate = FEE_PER_ACTION * (pages.len() as u64 + 3).max(2);
-                if self.transport.balance_zat().await? < floor.saturating_add(estimate) {
-                    report.pending = self.store.pending_outbox()?;
-                    report.dead = self.store.dead_outbox()?;
-                    report.blocked = true;
-                    report.last_error = Some(format!("balance below floor of {floor} zats"));
-                    return Ok(report);
-                }
+            let (start, month_key) = utc_month_bounds(now());
+            month_start = start;
+            let estimate = fee_estimate(pages.len());
+            if floor > 0 && self.transport.balance_zat().await? < floor.saturating_add(estimate) {
+                self.refresh_report(&mut report, month_start)?;
+                report.blocked = true;
+                report.last_error = Some(format!("balance below floor of {floor} zats"));
+                return Ok(report);
+            }
+            let projected = self
+                .store
+                .month_spend(month_start)?
+                .saturating_add(estimate);
+            if ceiling > 0 && projected > ceiling {
+                self.refresh_report(&mut report, month_start)?;
+                report.blocked = true;
+                report.last_error = Some("monthly fee ceiling reached".to_string());
+                return Ok(report);
+            }
+            if ceiling > 0
+                && u128::from(projected) * 10 >= u128::from(ceiling) * 8
+                && self.store.mark_fee_alert(month_key)?
+            {
+                report.month_alert = true;
+                println!("monthly fee alert: {projected} of {ceiling} zats projected");
             }
             let mut items = Vec::with_capacity(pages.len());
             let mut users = Vec::with_capacity(pages.len());
@@ -410,21 +431,45 @@ impl Handler {
             let ids: Vec<i64> = pages.iter().map(|page| page.id).collect();
             match self.transport.send_many(&items).await {
                 Ok(txid) => {
-                    self.store.mark_sent_many(&ids, &txid.0)?;
+                    self.store.record_sent_batch(
+                        &ids,
+                        std::slice::from_ref(&txid.0),
+                        estimate,
+                        pages.len() as u32,
+                        "outbox",
+                        now(),
+                    )?;
                     report.sent += pages.len() as u32;
                     report.batches += 1;
                 }
-                Err(TransportError::Protocol { txids, .. }) => {
-                    if let Some(txid) = txids.first() {
-                        self.store.mark_sent_many(&ids, txid)?;
-                        report.sent += pages.len() as u32;
-                        report.batches += 1;
+                Err(TransportError::Protocol { count, txids }) => {
+                    if txids.is_empty() {
+                        let attempts = pages.iter().map(|page| page.attempts).max().unwrap_or(0);
+                        self.store.record_attempt_many(
+                            &ids,
+                            backoff_seconds(attempts.saturating_add(1)),
+                        )?;
+                        self.refresh_report(&mut report, month_start)?;
+                        report.protocol_warnings += 1;
+                        report.last_error = Some(format!(
+                            "protocol violation: proposal produced {count} transactions"
+                        ));
+                        return Ok(report);
                     }
+                    self.store.record_sent_batch(
+                        &ids,
+                        &txids,
+                        estimate,
+                        pages.len() as u32,
+                        "outbox",
+                        now(),
+                    )?;
+                    report.sent += pages.len() as u32;
+                    report.batches += 1;
                     report.protocol_warnings += 1;
                 }
                 Err(TransportError::Request(message)) => {
-                    report.pending = self.store.pending_outbox()?;
-                    report.dead = self.store.dead_outbox()?;
+                    self.refresh_report(&mut report, month_start)?;
                     report.last_error = Some(message);
                     return Ok(report);
                 }
@@ -446,16 +491,46 @@ impl Handler {
                     }
                     self.store
                         .record_attempt_many(&ids, backoff_seconds(attempts))?;
-                    report.pending = self.store.pending_outbox()?;
-                    report.dead = self.store.dead_outbox()?;
+                    self.refresh_report(&mut report, month_start)?;
                     report.last_error = Some(message);
                     return Ok(report);
                 }
             }
         }
+        self.refresh_report(&mut report, month_start)?;
+        Ok(report)
+    }
+
+    fn refresh_report(
+        &self,
+        report: &mut OutboxReport,
+        month_start: i64,
+    ) -> Result<(), StoreError> {
         report.pending = self.store.pending_outbox()?;
         report.dead = self.store.dead_outbox()?;
-        Ok(report)
+        report.month_spend_zat = self.store.month_spend(month_start)?;
+        report.month_ceiling_zat = self.config.max_monthly_fee_zat;
+        Ok(())
+    }
+
+    pub async fn reconcile_fees(&self, now: i64) -> Result<u32, HandlerError> {
+        let since = now - 30 * DAY_SECONDS;
+        let spends = self.store.unreconciled_spends(since)?;
+        let fees: HashMap<String, u64> = self
+            .transport
+            .sent_fees_since(since)
+            .await?
+            .into_iter()
+            .map(|fee| (fee.txid, fee.fee_zat))
+            .collect();
+        let mut reconciled = 0;
+        for spend in spends {
+            if let Some(fee_zat) = fees.get(&spend.txid) {
+                self.store.set_spend_actual(&spend.txid, *fee_zat)?;
+                reconciled += 1;
+            }
+        }
+        Ok(reconciled)
     }
 
     async fn flush_individually(
@@ -472,14 +547,37 @@ impl Handler {
                 .await
             {
                 Ok(txid) => {
-                    self.store.mark_sent_many(&[page.id], &txid.0)?;
+                    self.store.record_sent_batch(
+                        &[page.id],
+                        &[txid.0],
+                        fee_estimate(1),
+                        1,
+                        "outbox",
+                        now(),
+                    )?;
                     report.sent += 1;
                 }
-                Err(TransportError::Protocol { txids, .. }) => {
-                    if let Some(txid) = txids.first() {
-                        self.store.mark_sent_many(&[page.id], txid)?;
-                        report.sent += 1;
+                Err(TransportError::Protocol { count, txids }) => {
+                    if txids.is_empty() {
+                        self.store.record_attempt_many(
+                            &[page.id],
+                            backoff_seconds(page.attempts.saturating_add(1)),
+                        )?;
+                        report.protocol_warnings += 1;
+                        last_error = Some(format!(
+                            "protocol violation: proposal produced {count} transactions"
+                        ));
+                        continue;
                     }
+                    self.store.record_sent_batch(
+                        &[page.id],
+                        &txids,
+                        fee_estimate(1),
+                        1,
+                        "outbox",
+                        now(),
+                    )?;
+                    report.sent += 1;
                     report.protocol_warnings += 1;
                 }
                 Err(TransportError::Recipient(message)) | Err(TransportError::Memo(message)) => {
@@ -519,11 +617,38 @@ impl Handler {
             }
             None => {
                 if let Some(first) = pages.first() {
-                    self.transport.send(to, first.text.as_bytes()).await?;
+                    self.send_direct(to, first.text.as_bytes()).await?;
                 }
                 Ok(())
             }
         }
+    }
+
+    async fn send_direct(&self, to: &str, memo: &[u8]) -> Result<(), HandlerError> {
+        let estimate = fee_estimate(1);
+        let floor = self.config.balance_floor_zat;
+        if floor > 0 && self.transport.balance_zat().await? < floor.saturating_add(estimate) {
+            return Err(HandlerError::Blocked(format!(
+                "balance below floor of {floor} zats"
+            )));
+        }
+        let (month_start, _) = utc_month_bounds(now());
+        let ceiling = self.config.max_monthly_fee_zat;
+        if ceiling > 0
+            && self
+                .store
+                .month_spend(month_start)?
+                .saturating_add(estimate)
+                > ceiling
+        {
+            return Err(HandlerError::Blocked(
+                "monthly fee ceiling reached".to_string(),
+            ));
+        }
+        let txid = self.transport.send(to, memo).await?;
+        self.store
+            .record_sent_batch(&[], &[txid.0], estimate, 1, "direct", now())?;
+        Ok(())
     }
 
     async fn send_error(
@@ -558,6 +683,54 @@ pub struct OutboxReport {
     pub protocol_warnings: u32,
     pub blocked: bool,
     pub last_error: Option<String>,
+    pub month_spend_zat: u64,
+    pub month_ceiling_zat: u64,
+    pub month_alert: bool,
+}
+
+fn fee_estimate(pages: usize) -> u64 {
+    FEE_PER_ACTION * (pages as u64 + 3).max(2)
+}
+
+fn utc_month_bounds(now: i64) -> (i64, i64) {
+    let (year, month) = civil_from_days(now.div_euclid(DAY_SECONDS));
+    (
+        days_from_civil(year, month, 1) * DAY_SECONDS,
+        year * 100 + month,
+    )
+}
+
+fn days_from_civil(mut year: i64, month: i64, day: i64) -> i64 {
+    if month <= 2 {
+        year -= 1;
+    }
+    let era = year.div_euclid(400);
+    let yoe = year - era * 400;
+    let doy = (153 * (month + if month > 2 { -3 } else { 9 }) + 2) / 5 + day - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146_097 + doe - 719_468
+}
+
+fn civil_from_days(days: i64) -> (i64, i64) {
+    let days = days + 719_468;
+    let era = days.div_euclid(146_097);
+    let doe = days - era * 146_097;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let mut year = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let month = mp + if mp < 10 { 3 } else { -9 };
+    if month <= 2 {
+        year += 1;
+    }
+    (year, month)
+}
+
+fn now() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|elapsed| elapsed.as_secs() as i64)
+        .unwrap_or(0)
 }
 
 fn backoff_seconds(attempts: u32) -> i64 {
@@ -695,6 +868,8 @@ pub enum HandlerError {
     Body(#[from] BodyError),
     #[error(transparent)]
     Envelope(#[from] EnvelopeError),
+    #[error("send blocked: {0}")]
+    Blocked(String),
 }
 
 #[cfg(test)]
@@ -812,6 +987,7 @@ mod tests {
 
     struct ProtocolTransport {
         inner: FakeTransport,
+        txids: Vec<String>,
     }
 
     #[async_trait::async_trait]
@@ -846,8 +1022,8 @@ mod tests {
 
         async fn send_many(&self, _items: &[BatchItem]) -> Result<TxId, TransportError> {
             Err(TransportError::Protocol {
-                count: 2,
-                txids: vec!["tx-a".to_string(), "tx-b".to_string()],
+                count: self.txids.len(),
+                txids: self.txids.clone(),
             })
         }
     }
@@ -914,6 +1090,7 @@ mod tests {
             failed_attempt_limit: 3,
             lockout_seconds: 3600,
             balance_floor_zat: 0,
+            max_monthly_fee_zat: 0,
             outbox_batch_size: 16,
         }
     }
@@ -1703,6 +1880,184 @@ mod tests {
         assert_eq!(fixture.sent().await.len(), 1);
     }
 
+    #[test]
+    fn utc_month_bounds_returns_the_month_start_and_key() {
+        assert_eq!(utc_month_bounds(0), (0, 197_001));
+        assert_eq!(utc_month_bounds(1_700_000_000), (1_698_796_800, 202_311));
+        assert_eq!(utc_month_bounds(1_709_208_000), (1_706_745_600, 202_402));
+        assert_eq!(utc_month_bounds(1_798_761_600), (1_798_761_600, 202_701));
+    }
+
+    #[tokio::test]
+    async fn a_successful_batch_records_a_spend() {
+        let fixture = Fixture::new(config());
+        board(&fixture);
+        let (_, token) = session(&fixture, ALICE, "alice");
+        deliver(&fixture, token, [92; 16], Command::Whoami).await;
+
+        let report = fixture.handler.flush_outbox().await.unwrap();
+        assert_eq!(report.sent, 1);
+        let sent = fixture.sent().await;
+        let spends = fixture.store.unreconciled_spends(0).unwrap();
+        assert_eq!(spends.len(), 1);
+        assert_eq!(spends[0].txid, sent[0].txid.0);
+        assert_eq!(spends[0].pages, 1);
+        assert_eq!(spends[0].fee_est_zat, 20_000);
+        assert_eq!(spends[0].reason, "outbox");
+    }
+
+    #[tokio::test]
+    async fn a_multi_transaction_protocol_result_records_each_txid() {
+        let recorder = FakeTransport::new("u1coordinator");
+        let fixture = Fixture::with(
+            config(),
+            Arc::new(ProtocolTransport {
+                inner: recorder.clone(),
+                txids: vec!["tx-a".to_string(), "tx-b".to_string()],
+            }),
+            recorder,
+        );
+        board(&fixture);
+        let (_, token) = session(&fixture, ALICE, "alice");
+        deliver(&fixture, token, [93; 16], Command::Whoami).await;
+
+        let report = fixture.handler.flush_outbox().await.unwrap();
+        assert_eq!(report.sent, 1);
+        let spends = fixture.store.unreconciled_spends(0).unwrap();
+        assert_eq!(spends.len(), 2);
+        let mut pages: Vec<u32> = spends.iter().map(|spend| spend.pages).collect();
+        pages.sort();
+        assert_eq!(pages, vec![0, 1]);
+        assert!(spends.iter().any(|spend| spend.txid == "tx-a"));
+        assert!(spends.iter().any(|spend| spend.txid == "tx-b"));
+    }
+
+    #[tokio::test]
+    async fn an_empty_protocol_result_backs_off_without_recording_a_spend() {
+        let recorder = FakeTransport::new("u1coordinator");
+        let fixture = Fixture::with(
+            config(),
+            Arc::new(ProtocolTransport {
+                inner: recorder.clone(),
+                txids: Vec::new(),
+            }),
+            recorder,
+        );
+        board(&fixture);
+        let (_, token) = session(&fixture, ALICE, "alice");
+        deliver(&fixture, token, [94; 16], Command::Whoami).await;
+
+        let report = fixture.handler.flush_outbox().await.unwrap();
+        assert_eq!(report.sent, 0);
+        assert_eq!(report.pending, 1);
+        assert_eq!(report.protocol_warnings, 1);
+        assert!(report.last_error.is_some());
+        assert!(fixture.store.queued_outbox().unwrap().is_empty());
+        assert!(fixture.store.unreconciled_spends(0).unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn the_monthly_ceiling_blocks_and_zero_disables_it() {
+        let fixture = Fixture::new(HandlerConfig {
+            max_monthly_fee_zat: 19_999,
+            ..config()
+        });
+        board(&fixture);
+        let (_, token) = session(&fixture, ALICE, "alice");
+        deliver(&fixture, token, [95; 16], Command::Whoami).await;
+        let blocked = fixture.handler.flush_outbox().await.unwrap();
+        assert!(blocked.blocked);
+        assert_eq!(blocked.sent, 0);
+        assert_eq!(blocked.pending, 1);
+        assert_eq!(
+            blocked.last_error.as_deref(),
+            Some("monthly fee ceiling reached")
+        );
+        assert!(fixture.sent().await.is_empty());
+
+        let at_limit = Fixture::new(HandlerConfig {
+            max_monthly_fee_zat: 20_000,
+            ..config()
+        });
+        board(&at_limit);
+        let (_, token) = session(&at_limit, ALICE, "alice");
+        deliver(&at_limit, token, [96; 16], Command::Whoami).await;
+        let allowed = at_limit.handler.flush_outbox().await.unwrap();
+        assert!(!allowed.blocked);
+        assert_eq!(allowed.sent, 1);
+
+        let disabled = Fixture::new(config());
+        board(&disabled);
+        let (_, token) = session(&disabled, ALICE, "alice");
+        deliver(&disabled, token, [97; 16], Command::Whoami).await;
+        let open = disabled.handler.flush_outbox().await.unwrap();
+        assert!(!open.blocked);
+        assert_eq!(open.sent, 1);
+        assert_eq!(open.month_ceiling_zat, 0);
+    }
+
+    #[tokio::test]
+    async fn the_monthly_alert_fires_once_per_month() {
+        let fixture = Fixture::new(HandlerConfig {
+            max_monthly_fee_zat: 100_000,
+            ..config()
+        });
+        fixture
+            .store
+            .record_sent_batch(&[], &["seed-tx".to_string()], 60_000, 10, "outbox", now())
+            .unwrap();
+        board(&fixture);
+        let (_, token) = session(&fixture, ALICE, "alice");
+
+        deliver(&fixture, token, [99; 16], Command::Whoami).await;
+        let first = fixture.handler.flush_outbox().await.unwrap();
+        assert!(first.month_alert);
+        assert_eq!(first.sent, 1);
+
+        deliver(&fixture, token, [100; 16], Command::Whoami).await;
+        let second = fixture.handler.flush_outbox().await.unwrap();
+        assert!(!second.month_alert);
+        assert_eq!(second.sent, 1);
+    }
+
+    #[tokio::test]
+    async fn a_direct_send_records_a_spend() {
+        let fixture = Fixture::new(config());
+        fixture
+            .handler
+            .handle(
+                &register_memo([98; 16], ALICE, "alice", "BADBADBADB"),
+                2_000,
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(fixture.sent().await.len(), 1);
+        let spends = fixture.store.unreconciled_spends(0).unwrap();
+        assert_eq!(spends.len(), 1);
+        assert_eq!(spends[0].reason, "direct");
+        assert_eq!(spends[0].pages, 1);
+        assert_eq!(spends[0].fee_est_zat, 20_000);
+    }
+
+    #[tokio::test]
+    async fn reconcile_fees_fills_the_actual_fee() {
+        let fixture = Fixture::new(config());
+        fixture
+            .store
+            .record_sent_batch(&[], &["tx-real".to_string()], 20_000, 1, "outbox", 100)
+            .unwrap();
+        fixture
+            .transport
+            .push_sent_fee("tx-real", 21_000, 100)
+            .await;
+
+        let reconciled = fixture.handler.reconcile_fees(100).await.unwrap();
+        assert_eq!(reconciled, 1);
+        assert!(fixture.store.unreconciled_spends(0).unwrap().is_empty());
+        assert_eq!(fixture.store.month_spend(0).unwrap(), 21_000);
+    }
+
     #[tokio::test]
     async fn three_queued_replies_go_out_in_one_batch() {
         let fixture = Fixture::new(config());
@@ -1729,6 +2084,7 @@ mod tests {
             config(),
             Arc::new(ProtocolTransport {
                 inner: recorder.clone(),
+                txids: vec!["tx-a".to_string(), "tx-b".to_string()],
             }),
             recorder,
         );

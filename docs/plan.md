@@ -378,7 +378,7 @@ Fees are paid by the sender of each transaction. The user pays for their command
 
 The coordinator's funded balance is only for fees. Its sends carry zero value plus a memo. zingolib 8.0.0 still prices with the pre-2009 ZIP 317 constants because the pinned librustzcash 0.31.0 has not adopted ZIP 2009 Revision 2: 5,000 zatoshis per logical action, minimum 10,000. A two-action reply costs 10,000 zatoshis (0.0001 ZEC). A 1 ZEC balance covers about 10,000 replies before refill. When zingolib adopts Revision 2, the same reply costs 2,000.
 
-The monthly ceiling is a config value, for example `max_monthly_fee_zat = 100_000_000` (1 ZEC) for a small board. At 10,000 zatoshis per reply, that covers about 10,000 replies per month. The coordinator records every fee in the outbox, refuses to send once the ceiling is reached, and alerts at 80 percent. It protects against a bug, a compromised token, or a spam wave draining the wallet. It is not a charge to users. Each coordinator sets their own ceiling.
+The monthly ceiling is a config value, for example `max_monthly_fee_zat = 100_000_000` (1 ZEC) for a small board. At 10,000 zatoshis per reply, that covers about 10,000 replies per month. The coordinator records every fee in the spends ledger, refuses to send once the ceiling is reached, and alerts at 80 percent. It protects against a bug, a compromised token, or a spam wave draining the wallet. It is not a charge to users. Each coordinator sets their own ceiling.
 
 ## 13. Definition of done
 

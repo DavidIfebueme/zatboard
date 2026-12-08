@@ -26,6 +26,13 @@ pub struct SentMemo {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SentFee {
+    pub txid: String,
+    pub fee_zat: u64,
+    pub at: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BatchItem {
     pub to: String,
     pub memo: Vec<u8>,
@@ -61,6 +68,9 @@ pub trait MemoTransport: Send + Sync {
     async fn received_since(&self, height: u32) -> Result<Vec<InboundMemo>, TransportError>;
     async fn send(&self, to: &str, memo: &[u8]) -> Result<TxId, TransportError>;
     async fn send_many(&self, items: &[BatchItem]) -> Result<TxId, TransportError>;
+    async fn sent_fees_since(&self, _since: i64) -> Result<Vec<SentFee>, TransportError> {
+        Ok(Vec::new())
+    }
     fn indexer_protocol(&self) -> Option<String> {
         None
     }
@@ -74,6 +84,7 @@ struct FakeState {
     blocks: HashMap<u32, [u8; 32]>,
     inbound: Vec<InboundMemo>,
     sent: Vec<SentMemo>,
+    sent_fees: Vec<SentFee>,
 }
 
 #[derive(Debug, Clone)]
@@ -91,6 +102,7 @@ impl FakeTransport {
                 blocks: HashMap::new(),
                 inbound: Vec::new(),
                 sent: Vec::new(),
+                sent_fees: Vec::new(),
             })),
         }
     }
@@ -113,6 +125,14 @@ impl FakeTransport {
 
     pub async fn sent(&self) -> Vec<SentMemo> {
         self.state.lock().await.sent.clone()
+    }
+
+    pub async fn push_sent_fee(&self, txid: impl Into<String>, fee_zat: u64, at: i64) {
+        self.state.lock().await.sent_fees.push(SentFee {
+            txid: txid.into(),
+            fee_zat,
+            at,
+        });
     }
 
     pub async fn inbound_len(&self) -> usize {
@@ -187,6 +207,16 @@ impl MemoTransport for FakeTransport {
             });
         }
         Ok(txid)
+    }
+
+    async fn sent_fees_since(&self, since: i64) -> Result<Vec<SentFee>, TransportError> {
+        let state = self.state.lock().await;
+        Ok(state
+            .sent_fees
+            .iter()
+            .filter(|fee| fee.at >= since)
+            .cloned()
+            .collect())
     }
 }
 

@@ -144,7 +144,7 @@ A run passes when the summary ends with `result=pass` and all of these hold:
 - Every `write` note is readable with `cat` after the next restart.
 - The folder listing grows by one note per iteration.
 - History returns the chat lines in order.
-- The balance deltas are positive and match the expected fee spend.
+- Each outgoing wallet transaction has a `spends` row, and the wallet fee sum matches `sum(coalesce(fee_actual_zat, fee_est_zat))` in `spends` for the run window. Balance deltas are noisy because change and incoming notes move the balance, so compare fees tx to tx. Run one more `poll` after the workload stops so the last batch's actual fee is reconciled before you compare.
 - No duplicate notes or chat lines appear for one iteration.
 
 `poll_retries` may be greater than zero. A retry that later succeeds is the outbox working, not a failure.
