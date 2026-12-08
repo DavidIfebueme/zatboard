@@ -15,6 +15,7 @@ pub struct CoordinatorConfig {
     pub failed_attempt_limit: u32,
     pub lockout_seconds: i64,
     pub balance_floor_zat: u64,
+    pub max_monthly_fee_zat: u64,
     pub outbox_batch_size: u32,
 }
 
@@ -31,6 +32,7 @@ impl Default for CoordinatorConfig {
             failed_attempt_limit: 3,
             lockout_seconds: 3600,
             balance_floor_zat: 5_000_000,
+            max_monthly_fee_zat: 0,
             outbox_batch_size: 16,
         }
     }
@@ -90,6 +92,7 @@ impl CoordinatorConfig {
                 }
                 "lockout_seconds" => config.lockout_seconds = parse_positive_i64(key, value)?,
                 "balance_floor_zat" => config.balance_floor_zat = parse_u64(key, value)?,
+                "max_monthly_fee_zat" => config.max_monthly_fee_zat = parse_u64(key, value)?,
                 "outbox_batch_size" => config.outbox_batch_size = parse_batch_size(key, value)?,
                 other => return Err(ConfigError::UnknownKey(other.to_string())),
             }
@@ -104,7 +107,7 @@ impl CoordinatorConfig {
         let text = format!(
             "data_dir={}\nindexer={}\nchain={}\nfinality_depth={}\nrescan_depth={}\n\
              daily_challenge_limit={}\nhourly_command_limit={}\nfailed_attempt_limit={}\nlockout_seconds={}\n\
-             balance_floor_zat={}\noutbox_batch_size={}\n",
+             balance_floor_zat={}\nmax_monthly_fee_zat={}\noutbox_batch_size={}\n",
             self.data_dir.display(),
             self.indexer,
             self.chain,
@@ -115,6 +118,7 @@ impl CoordinatorConfig {
             self.failed_attempt_limit,
             self.lockout_seconds,
             self.balance_floor_zat,
+            self.max_monthly_fee_zat,
             self.outbox_batch_size
         );
         fs::write(path, text).map_err(ConfigError::Write)?;
@@ -237,6 +241,7 @@ mod tests {
             failed_attempt_limit: 5,
             lockout_seconds: 900,
             balance_floor_zat: 2_000_000,
+            max_monthly_fee_zat: 100_000_000,
             outbox_batch_size: 8,
         };
         config.save(&path).unwrap();
@@ -320,6 +325,18 @@ mod tests {
                 Err(ConfigError::InvalidValue { .. })
             ));
         }
+    }
+
+    #[test]
+    fn parses_the_monthly_fee_ceiling() {
+        let absent = CoordinatorConfig::parse("indexer=https://example.test:443\n").unwrap();
+        assert_eq!(absent.max_monthly_fee_zat, 0);
+        let present = CoordinatorConfig::parse("max_monthly_fee_zat=100000000\n").unwrap();
+        assert_eq!(present.max_monthly_fee_zat, 100_000_000);
+        assert!(matches!(
+            CoordinatorConfig::parse("max_monthly_fee_zat=many\n"),
+            Err(ConfigError::InvalidValue { .. })
+        ));
     }
 
     #[test]

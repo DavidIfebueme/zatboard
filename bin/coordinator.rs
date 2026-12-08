@@ -214,6 +214,7 @@ async fn poll(args: &[String]) -> Result<(), String> {
             failed_attempt_limit: config.failed_attempt_limit,
             lockout_seconds: config.lockout_seconds,
             balance_floor_zat: config.balance_floor_zat,
+            max_monthly_fee_zat: config.max_monthly_fee_zat,
             outbox_batch_size: config.outbox_batch_size as usize,
         },
     );
@@ -229,6 +230,10 @@ async fn poll(args: &[String]) -> Result<(), String> {
             Err(error) => eprintln!("txid={} handler error: {error}", memo.txid),
         }
     }
+    handler
+        .reconcile_fees(now_seconds())
+        .await
+        .map_err(|error| format!("fee reconciliation failed: {error}"))?;
     let report = handler
         .flush_outbox()
         .await
@@ -258,8 +263,8 @@ async fn poll(args: &[String]) -> Result<(), String> {
         eprintln!("outbox dead pages: {}", report.dead);
     }
     println!(
-        "outbox_sent={} outbox_batches={} outbox_dead={}",
-        report.sent, report.batches, report.dead
+        "outbox_sent={} outbox_batches={} outbox_dead={} month_spend_zat={} month_ceiling_zat={}",
+        report.sent, report.batches, report.dead, report.month_spend_zat, report.month_ceiling_zat
     );
     Ok(())
 }
