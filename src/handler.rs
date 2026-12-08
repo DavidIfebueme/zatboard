@@ -317,8 +317,8 @@ impl Handler {
                 .set_session_caps(token_hash(envelope.token), *bits)?;
             return Ok(());
         }
-        let caps = self.store.session_caps(token_hash(envelope.token))?;
-        let compress = self.config.compression_enabled && caps & 1 != 0;
+        let compress = self.config.compression_enabled
+            && (self.store.session_caps(token_hash(envelope.token))? & 1) != 0;
         let label = command_label(&command);
         if let Some(cached) = self.store.cached_response(user.id, envelope.id)? {
             if self.store.outbox_pages(user.id, envelope.id)?.is_empty() {
@@ -402,7 +402,7 @@ impl Handler {
         let ok = matches!(response, Response::Ok { .. });
         let built = build_pages(id, response, compress)?;
         if ok {
-            self.store.record_response_stats(&ResponseStat {
+            if let Err(error) = self.store.record_response_stats(&ResponseStat {
                 user_id: user.id,
                 request_id: id,
                 created_at: now,
@@ -413,7 +413,9 @@ impl Handler {
                 sent_bytes: built.sent_bytes,
                 codec: if built.compressed { "deflate" } else { "raw" },
                 truncated: built.truncated,
-            })?;
+            }) {
+                eprintln!("response stats failed: {error}");
+            }
         }
         self.store
             .queue_response(user.id, id, &built.pages, now, !built.compressed)?;
@@ -2726,6 +2728,24 @@ mod tests {
             })
             .collect();
         assert_eq!(inflate_responses(&compressed), raw_text);
+    }
+
+    #[tokio::test]
+    async fn a_caps_command_sets_the_session_capability_without_a_reply() {
+        let fixture = Fixture::new(config());
+        board(&fixture);
+        let (_, token) = session(&fixture, ALICE, "alice");
+        deliver(&fixture, token, [110; 16], Command::Caps { bits: 1 }).await;
+        assert_eq!(fixture.store.session_caps(token_hash(token)).unwrap(), 1);
+        assert!(fixture.sent().await.is_empty());
+    }
+
+    #[test]
+    fn an_empty_response_falls_back_to_one_raw_page() {
+        let built = build_ok_pages([6; 16], "", true).unwrap();
+        assert!(!built.compressed);
+        assert_eq!(built.sent_pages, 1);
+        assert_eq!(built.pages.len(), 1);
     }
 
     #[tokio::test]

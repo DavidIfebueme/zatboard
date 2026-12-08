@@ -2575,6 +2575,23 @@ mod tests {
         assert_eq!(server.transport.sent().await.len(), 1);
     }
 
+    #[test]
+    fn a_raw_stream_rejects_a_later_compressed_page() {
+        let mut stream = PageStream::Raw(PageAssembler::new(2).unwrap());
+        stream
+            .push(
+                1,
+                Response::Ok {
+                    data: "a".to_string(),
+                },
+            )
+            .unwrap();
+        let error = stream
+            .push(2, Response::Compressed { data: vec![1, 2] })
+            .unwrap_err();
+        assert!(matches!(error, ClientError::Compression(_)));
+    }
+
     #[tokio::test]
     async fn a_mixed_encoding_response_is_rejected() {
         let server = CardServer::mixed();
