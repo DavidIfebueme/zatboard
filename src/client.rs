@@ -1,10 +1,11 @@
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::env;
 use std::fs;
-use std::io::Write;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
+use flate2::read::DeflateDecoder;
 use rand::rngs::OsRng;
 use rand::RngCore;
 use zingolib::config::ChainType;
@@ -17,6 +18,7 @@ pub const DEFAULT_INDEXER: &str = "https://testnet.zec.rocks:443";
 pub const PROTOCOL_VERSION: u8 = 1;
 pub const RESPONSE_TIMEOUT: Duration = Duration::from_secs(300);
 pub const POLL_INTERVAL: Duration = Duration::from_secs(5);
+pub const MAX_DECOMPRESSED_BYTES: usize = 48 * 1024;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ClientConfig {
@@ -425,6 +427,22 @@ pub async fn send_request(
     Ok(())
 }
 
+pub async fn send_caps(
+    transport: &dyn MemoTransport,
+    board: &str,
+    token: [u8; 16],
+) -> Result<(), ClientError> {
+    send_request(
+        transport,
+        board,
+        Kind::Command,
+        new_request_id(),
+        token,
+        Body::Command(Command::Caps { bits: 1 }),
+    )
+    .await
+}
+
 pub async fn wait_for_response(
     transport: &dyn MemoTransport,
     board: &str,
@@ -541,23 +559,33 @@ pub async fn execute_command(
     .await?;
     let (envelope, response) =
         wait_for_response(transport, &board.name, id, 1, RESPONSE_TIMEOUT).await?;
-    let Response::Ok { data } = response else {
-        return Ok(response);
-    };
-    if envelope.pages <= 1 {
-        return Ok(Response::Ok { data });
-    }
-    let mut assembler = PageAssembler::new(envelope.pages)?;
-    assembler.push(1, &data)?;
-    while let Some(page) = assembler.next_page() {
-        if let Some(response) = find_page(transport, id, page, envelope.pages).await? {
-            match response {
-                Response::Ok { data } => {
-                    assembler.push(page, &data)?;
-                    continue;
-                }
-                other => return Ok(other),
+    let mut stream = match response {
+        Response::Ok { data } => {
+            if envelope.pages <= 1 {
+                return Ok(Response::Ok { data });
             }
+            let mut stream = PageStream::Raw(PageAssembler::new(envelope.pages)?);
+            stream.push(1, Response::Ok { data })?;
+            stream
+        }
+        Response::Compressed { data } => {
+            if envelope.pages <= 1 {
+                return Ok(Response::Ok {
+                    data: inflate(&data)?,
+                });
+            }
+            let mut stream = PageStream::Deflate(BytePageAssembler::new(envelope.pages)?);
+            stream.push(1, Response::Compressed { data })?;
+            stream
+        }
+        other => return Ok(other),
+    };
+    while let Some(page) = stream.next_page() {
+        if let Some(response) = find_page(transport, id, page, envelope.pages).await? {
+            if let Some(other) = stream.push(page, response)? {
+                return Ok(other);
+            }
+            continue;
         }
         let fetch_id = new_request_id();
         send_request(
@@ -594,14 +622,126 @@ pub async fn execute_command(
                 page_envelope.pages, envelope.pages
             )));
         }
-        match page_response {
-            Response::Ok { data } => assembler.push(page, &data)?,
-            other => return Ok(other),
+        if let Some(other) = stream.push(page, page_response)? {
+            return Ok(other);
         }
     }
-    Ok(Response::Ok {
-        data: assembler.into_data(),
-    })
+    stream.finish()
+}
+
+enum PageStream {
+    Raw(PageAssembler),
+    Deflate(BytePageAssembler),
+}
+
+impl PageStream {
+    fn push(&mut self, page: u8, response: Response) -> Result<Option<Response>, ClientError> {
+        match (self, response) {
+            (Self::Raw(assembler), Response::Ok { data }) => {
+                assembler.push(page, &data)?;
+                Ok(None)
+            }
+            (Self::Deflate(assembler), Response::Compressed { data }) => {
+                assembler.push(page, &data)?;
+                Ok(None)
+            }
+            (Self::Raw(_), Response::Compressed { .. })
+            | (Self::Deflate(_), Response::Ok { .. }) => Err(ClientError::Compression(format!(
+                "page {page} changed encoding mid-response"
+            ))),
+            (_, other) => Ok(Some(other)),
+        }
+    }
+
+    fn next_page(&self) -> Option<u8> {
+        match self {
+            Self::Raw(assembler) => assembler.next_page(),
+            Self::Deflate(assembler) => assembler.next_page(),
+        }
+    }
+
+    fn finish(self) -> Result<Response, ClientError> {
+        match self {
+            Self::Raw(assembler) => Ok(Response::Ok {
+                data: assembler.into_data(),
+            }),
+            Self::Deflate(assembler) => Ok(Response::Ok {
+                data: inflate(&assembler.into_data())?,
+            }),
+        }
+    }
+}
+
+fn inflate(input: &[u8]) -> Result<String, ClientError> {
+    if input.is_empty() {
+        return Err(ClientError::Compression(
+            "compressed response is empty".to_string(),
+        ));
+    }
+    let mut decoder = DeflateDecoder::new(input);
+    let mut output = Vec::new();
+    (&mut decoder)
+        .take(MAX_DECOMPRESSED_BYTES as u64 + 1)
+        .read_to_end(&mut output)
+        .map_err(|error| ClientError::Compression(error.to_string()))?;
+    if output.len() > MAX_DECOMPRESSED_BYTES {
+        return Err(ClientError::Compression(format!(
+            "decompressed response exceeds {MAX_DECOMPRESSED_BYTES} bytes"
+        )));
+    }
+    if decoder.total_in() != input.len() as u64 {
+        return Err(ClientError::Compression(
+            "compressed response has trailing bytes".to_string(),
+        ));
+    }
+    String::from_utf8(output).map_err(|error| ClientError::Compression(error.to_string()))
+}
+
+#[derive(Debug)]
+pub struct BytePageAssembler {
+    total: u8,
+    received: u8,
+    data: Vec<u8>,
+}
+
+impl BytePageAssembler {
+    pub fn new(total: u8) -> Result<Self, ClientError> {
+        if total == 0 {
+            return Err(ClientError::PageOrder {
+                page: 0,
+                pages: total,
+            });
+        }
+        Ok(Self {
+            total,
+            received: 0,
+            data: Vec::new(),
+        })
+    }
+
+    pub fn push(&mut self, page: u8, chunk: &[u8]) -> Result<(), ClientError> {
+        if self.received >= self.total || page != self.received + 1 {
+            return Err(ClientError::PageOrder {
+                page,
+                pages: self.total,
+            });
+        }
+        self.data.extend_from_slice(chunk);
+        self.received = page;
+        Ok(())
+    }
+
+    pub fn next_page(&self) -> Option<u8> {
+        if self.received < self.total {
+            Some(self.received + 1)
+        } else {
+            None
+        }
+    }
+
+    pub fn into_data(self) -> Vec<u8> {
+        self.data
+    }
 }
 
 #[derive(Debug)]
@@ -1423,6 +1563,8 @@ pub enum ClientError {
     Body(String),
     #[error("envelope failed: {0}")]
     Envelope(String),
+    #[error("compression failed: {0}")]
+    Compression(String),
     #[error("error {code}: {message}")]
     Remote { code: String, message: String },
     #[error("the coordinator did not reply within {seconds}s; if the session expired, run zatboard login --board {board}")]
@@ -1443,6 +1585,23 @@ mod tests {
 
     fn args(values: &[&str]) -> Vec<String> {
         values.iter().map(|value| value.to_string()).collect()
+    }
+
+    fn deflate(data: &[u8]) -> Vec<u8> {
+        let mut encoder =
+            flate2::write::DeflateEncoder::new(Vec::new(), flate2::Compression::new(6));
+        encoder.write_all(data).unwrap();
+        encoder.finish().unwrap()
+    }
+
+    fn high_entropy(length: usize) -> String {
+        let mut seed = 11u32;
+        (0..length)
+            .map(|_| {
+                seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                char::from(b'!' + (seed % 94) as u8)
+            })
+            .collect()
     }
 
     #[test]
@@ -1941,6 +2100,34 @@ mod tests {
         ));
     }
 
+    #[test]
+    fn inflate_rejects_bombs_truncation_trailing_bytes_empty_and_invalid_utf8() {
+        let big = deflate(&vec![b'a'; MAX_DECOMPRESSED_BYTES + 1]);
+        assert!(matches!(inflate(&big), Err(ClientError::Compression(_))));
+
+        let stream = deflate(b"hello");
+        assert_eq!(inflate(&stream).unwrap(), "hello");
+        assert!(matches!(
+            inflate(&stream[..stream.len() - 1]),
+            Err(ClientError::Compression(_))
+        ));
+
+        let mut trailing = stream.clone();
+        trailing.push(0);
+        assert!(matches!(
+            inflate(&trailing),
+            Err(ClientError::Compression(_))
+        ));
+
+        assert!(matches!(inflate(&[]), Err(ClientError::Compression(_))));
+
+        let invalid = deflate(&[0xff, 0xfe]);
+        assert!(matches!(
+            inflate(&invalid),
+            Err(ClientError::Compression(_))
+        ));
+    }
+
     #[derive(Debug)]
     struct CardServer {
         transport: FakeTransport,
@@ -1950,6 +2137,8 @@ mod tests {
         bad_total: bool,
         duplicate: bool,
         long: bool,
+        compressed: bool,
+        mixed: bool,
     }
 
     impl CardServer {
@@ -1962,6 +2151,8 @@ mod tests {
                 bad_total: false,
                 duplicate: false,
                 long: false,
+                compressed: false,
+                mixed: false,
             }
         }
 
@@ -2003,6 +2194,61 @@ mod tests {
             }
         }
 
+        fn compressed() -> Self {
+            Self {
+                prefetch: true,
+                compressed: true,
+                ..Self::new()
+            }
+        }
+
+        fn mixed() -> Self {
+            Self {
+                prefetch: true,
+                compressed: true,
+                mixed: true,
+                ..Self::new()
+            }
+        }
+
+        async fn deliver_compressed(&self, id: [u8; 16]) {
+            let text = high_entropy(3_000);
+            let compressed = deflate(text.as_bytes());
+            let chunks: Vec<&[u8]> = compressed.chunks(342).collect();
+            let pages = chunks.len() as u8;
+            for (index, chunk) in chunks.iter().enumerate() {
+                let page = index as u8 + 1;
+                let response = if self.mixed && page == 2 {
+                    Response::Ok {
+                        data: "raw".to_string(),
+                    }
+                } else {
+                    Response::Compressed {
+                        data: chunk.to_vec(),
+                    }
+                };
+                let body = Body::Response(response).encode().unwrap();
+                let envelope = Envelope {
+                    kind: Kind::Response,
+                    flags: Flags::new(0).with(Flags::LAST_PAGE, page == pages),
+                    id,
+                    token: [0u8; 16],
+                    page,
+                    pages,
+                    body,
+                };
+                self.transport
+                    .push_inbound(InboundMemo {
+                        txid: format!("compressed-{page}"),
+                        memo_key: [page; 32],
+                        height: 1,
+                        block_hash: [0u8; 32],
+                        text: envelope.encode().unwrap(),
+                    })
+                    .await;
+            }
+        }
+
         async fn respond(&self, memo: &[u8]) {
             let Ok(text) = std::str::from_utf8(memo) else {
                 return;
@@ -2019,6 +2265,10 @@ mod tests {
             };
             match command {
                 Command::History { .. } => {
+                    if self.compressed {
+                        self.deliver_compressed(envelope.id).await;
+                        return;
+                    }
                     let chunks = if self.long {
                         (0..16)
                             .map(|page| format!("{page:02}{}", "x".repeat(338)))
@@ -2295,6 +2545,58 @@ mod tests {
         };
         assert_eq!(data.len(), 16 * 340);
         assert_eq!(server.transport.sent().await.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_compressed_multi_page_response_is_inflated() {
+        let server = CardServer::compressed();
+        let board = BoardConfig {
+            name: "work".to_string(),
+            address: ADDRESS.to_string(),
+            reply: Some(ADDRESS.to_string()),
+            token: Some([7; 16]),
+            protocol: PROTOCOL_VERSION,
+        };
+        let response = execute_command(
+            &server,
+            &board,
+            Command::History {
+                path: "/board".to_string(),
+                limit: 5,
+                before: None,
+            },
+        )
+        .await
+        .unwrap();
+        let Response::Ok { data } = response else {
+            panic!("expected ok response");
+        };
+        assert_eq!(data, high_entropy(3_000));
+        assert_eq!(server.transport.sent().await.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_mixed_encoding_response_is_rejected() {
+        let server = CardServer::mixed();
+        let board = BoardConfig {
+            name: "work".to_string(),
+            address: ADDRESS.to_string(),
+            reply: Some(ADDRESS.to_string()),
+            token: Some([7; 16]),
+            protocol: PROTOCOL_VERSION,
+        };
+        let error = execute_command(
+            &server,
+            &board,
+            Command::History {
+                path: "/board".to_string(),
+                limit: 5,
+                before: None,
+            },
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(error, ClientError::Compression(_)));
     }
 
     #[tokio::test]

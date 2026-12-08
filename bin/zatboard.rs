@@ -329,6 +329,9 @@ async fn join(
     board_config.save(&paths.board_file(&board))?;
     config.active_board = Some(board.clone());
     config.save(&paths.config_file())?;
+    if let Err(error) = client::send_caps(&transport, &board_config.address, token).await {
+        eprintln!("capability announcement failed: {error}");
+    }
     println!("joined={board}");
     println!("address={}", board_config.address);
     println!("reply={}", board_config.reply.as_deref().unwrap_or(""));
@@ -355,6 +358,9 @@ async fn login(board: String) -> Result<(), ClientError> {
     updated.reply = Some(reply);
     updated.token = Some(token);
     updated.save(&paths.board_file(&board))?;
+    if let Err(error) = client::send_caps(&transport, &updated.address, token).await {
+        eprintln!("capability announcement failed: {error}");
+    }
     println!("logged_in={board}");
     Ok(())
 }
