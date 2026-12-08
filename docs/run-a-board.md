@@ -448,7 +448,7 @@ zatboard-coordinator balance --config /etc/zatboard/coordinator.conf
 
 Send more TAZ to the board address. On testnet, 0.1 to 0.5 TAZ is plenty for a small board. On mainnet, size the balance against 10,000 zats per reply and the number of replies you expect per month.
 
-This tree has an automatic balance floor. It has no monthly fee ceiling and no per-send fee accounting. The plan adds both before mainnet. Until then, watch the balance and set an external alert on the address.
+This tree has an automatic balance floor and a monthly fee ceiling. It records every send in the spends ledger. The estimate is recorded at send time and the actual fee is filled from the wallet on the next `poll`.
 
 ### Indexer outage
 
@@ -495,14 +495,44 @@ hourly_command_limit=60
 failed_attempt_limit=3
 lockout_seconds=3600
 balance_floor_zat=5000000
+max_monthly_fee_zat=0
 outbox_batch_size=16
 ```
 
 `outbox_batch_size` sets how many reply pages one transaction carries. The default is 16. Set it to 1 to disable batching.
 
+`max_monthly_fee_zat` caps the fees the coordinator records in a UTC month. The default is 0, which disables the ceiling. When a batch would push the month past the cap, `poll` stops with `monthly fee ceiling reached` and leaves the pages queued. At 80 percent of the cap the coordinator prints one alert per month. Raise the cap or top up the wallet to clear a block. A config file written by this version does not load in a 0.3.0 binary, because the parser rejects unknown keys.
+
 A relative `data_dir` resolves against the directory that holds the config file. Use an absolute path for a service.
 
 ## Troubleshooting
+
+### Fee breakdown
+
+Every broadcast is one `spends` row. `fee_actual_zat` is filled from the wallet on the next `poll` once the transaction is visible, and `fee_est_zat` stands in until then. A page fee is an attribution, not a charge to the recipient.
+
+```sh
+sqlite3 /var/lib/zatboard/zatboard.db <<'SQL'
+SELECT reason,
+       count(*) AS txns,
+       sum(pages) AS pages,
+       sum(coalesce(fee_actual_zat, fee_est_zat)) AS zat
+FROM spends
+GROUP BY reason;
+SQL
+```
+
+Join the outbox to the ledger for fee per reply:
+
+```sh
+sqlite3 /var/lib/zatboard/zatboard.db <<'SQL'
+SELECT o.user_id, o.request_id, count(*) AS pages, s.txid,
+       coalesce(s.fee_actual_zat, s.fee_est_zat) AS fee_zat
+FROM outbox o
+JOIN spends s ON s.txid = o.txid
+GROUP BY o.user_id, o.request_id, s.txid;
+SQL
+```
 
 ### Dead reply pages
 

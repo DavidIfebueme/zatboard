@@ -60,7 +60,7 @@ The coordinator reads every memo addressed to it by design. There is no end-to-e
 | Token theft | Attacker copies a session file or token | 128-bit random token, SHA-256 at rest, mode 0600 file, 30-day expiry, revocation, logout | Partial |
 | Coordinator compromise | Attacker gets the host or database | File modes, dedicated user, hardened unit, encrypted backups, small balance, no end-to-end claim | Partial |
 | Reorg | A confirmed memo disappears or moves | Finality depth, block hash continuity check, rescan window, idempotent commands | Shipped |
-| Fee exhaustion | A bug or spam wave drains the wallet | Invite-only access, quotas, fee accounting, balance floor, monthly ceiling | Partial |
+| Fee exhaustion | A bug or spam wave drains the wallet | Invite-only access, quotas, fee accounting, balance floor, monthly ceiling | Shipped |
 | Oversized or malformed memo | Parser panic or resource use | 512-byte memo cap, 346-byte body cap, typed decoder with strict errors | Partial |
 | Database corruption | Crash during a write | WAL, real transactions, a single writer, `busy_timeout`, backups | Shipped |
 | Indexer privacy loss | Public indexer sees the coordinator's IP and queries | Document it. Self-host Zebra for operators who care | Shipped |
@@ -102,10 +102,10 @@ Controls:
 - A daily challenge budget for registration.
 - A per-user hourly command limit.
 - A balance floor that stops sends when the wallet is low. Shipped.
-- A monthly fee ceiling. Planned.
-- A persistent outbox with retries. Shipped. Fee accounting per reply. Planned.
+- A monthly fee ceiling. Shipped.
+- A persistent outbox with retries. Shipped. Fee accounting per reply. Shipped.
 
-The current tree has the floor and the outbox. It does not have the monthly ceiling or per-send fee accounting, so an operator must watch the balance.
+The current tree has the floor, the outbox, the spends ledger, and the monthly ceiling. The coordinator records an estimate at send and fills the actual fee from the wallet on the next poll, so an operator can watch the month spend instead of only the balance.
 
 Residual risk: a compromised member token can spend up to the hourly limit until the token is revoked or the balance runs out.
 
@@ -163,7 +163,7 @@ Residual risk: a reorg deeper than the rescan window, or a memo that vanishes af
 
 The sender pays each transaction. A member pays for command memos. The coordinator pays for replies, challenges, and tokens.
 
-The invite gate limits who can cause replies. Quotas limit how often. The balance floor is in this tree. The monthly ceiling and per-send fee accounting are planned. Until they land, an operator must alert on the balance and keep the wallet small.
+The invite gate limits who can cause replies. Quotas limit how often. The balance floor, the spends ledger, and the monthly fee ceiling are in this tree.
 
 ### Malformed input
 
