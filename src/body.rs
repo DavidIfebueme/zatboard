@@ -8,6 +8,7 @@ const STATUS_OK: u8 = 0;
 const STATUS_ERR: u8 = 1;
 const STATUS_CHALLENGE: u8 = 2;
 const STATUS_TOKEN: u8 = 3;
+const STATUS_COMPRESSED: u8 = 4;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Body {
@@ -151,6 +152,7 @@ pub enum Response {
     Err { code: ErrorCode, message: String },
     Challenge { value: [u8; 16] },
     Token { value: [u8; 16] },
+    Compressed { data: Vec<u8> },
 }
 
 impl Body {
@@ -404,6 +406,10 @@ impl Response {
                 writer.put_u8(STATUS_TOKEN);
                 writer.put_array(value);
             }
+            Response::Compressed { data } => {
+                writer.put_u8(STATUS_COMPRESSED);
+                writer.put_bytes(data)?;
+            }
         }
         Ok(())
     }
@@ -423,6 +429,9 @@ impl Response {
             }),
             STATUS_TOKEN => Ok(Response::Token {
                 value: reader.take_array()?,
+            }),
+            STATUS_COMPRESSED => Ok(Response::Compressed {
+                data: reader.take_bytes()?,
             }),
             other => Err(BodyError::InvalidStatus(other)),
         }
@@ -456,6 +465,14 @@ impl Writer {
             .map_err(|_| BodyError::StringTooLong { len: value.len() })?;
         self.put_u16(length);
         self.buffer.extend_from_slice(value.as_bytes());
+        Ok(())
+    }
+
+    fn put_bytes(&mut self, value: &[u8]) -> Result<(), BodyError> {
+        let length = u16::try_from(value.len())
+            .map_err(|_| BodyError::StringTooLong { len: value.len() })?;
+        self.put_u16(length);
+        self.buffer.extend_from_slice(value);
         Ok(())
     }
 }
@@ -514,6 +531,18 @@ impl<'a> Reader<'a> {
         let bytes = self.take(declared)?;
         let text = std::str::from_utf8(bytes).map_err(|_| BodyError::InvalidUtf8)?;
         Ok(text.to_owned())
+    }
+
+    fn take_bytes(&mut self) -> Result<Vec<u8>, BodyError> {
+        let declared = usize::from(self.take_u16()?);
+        let remaining = self.input.len() - self.position;
+        if declared > remaining {
+            return Err(BodyError::LengthExceedsInput {
+                declared,
+                remaining,
+            });
+        }
+        Ok(self.take(declared)?.to_vec())
     }
 
     fn finish(self) -> Result<(), BodyError> {
@@ -633,6 +662,9 @@ mod tests {
             }),
             Body::Response(Response::Challenge { value: [5; 16] }),
             Body::Response(Response::Token { value: [7; 16] }),
+            Body::Response(Response::Compressed {
+                data: vec![0xff, 0x00, 0x80, b'h'],
+            }),
         ]
     }
 
@@ -642,6 +674,15 @@ mod tests {
             let encoded = body.encode().unwrap();
             assert_eq!(Body::decode(&encoded).unwrap(), body);
         }
+    }
+
+    #[test]
+    fn compressed_response_round_trips_arbitrary_bytes() {
+        let body = Body::Response(Response::Compressed {
+            data: vec![0xff, 0x00, 0xfe, 0xc3, 0x28],
+        });
+        let encoded = body.encode().unwrap();
+        assert_eq!(Body::decode(&encoded).unwrap(), body);
     }
 
     #[test]
@@ -741,8 +782,8 @@ mod tests {
         assert_eq!(Body::decode(&revoke), Err(BodyError::InvalidPerm(0)));
 
         assert_eq!(
-            Body::decode(&[TAG_RESPONSE, 4]),
-            Err(BodyError::InvalidStatus(4))
+            Body::decode(&[TAG_RESPONSE, 6]),
+            Err(BodyError::InvalidStatus(6))
         );
 
         assert_eq!(

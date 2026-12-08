@@ -505,6 +505,9 @@ fn print_response(board: &str, response: Response) -> Result<(), ClientError> {
         Response::Challenge { .. } | Response::Token { .. } => Err(ClientError::Unexpected(
             "received an authentication response to a command".to_string(),
         )),
+        Response::Compressed { .. } => Err(ClientError::Unexpected(
+            "received a compressed response to a command".to_string(),
+        )),
     }
 }
 
@@ -517,6 +520,7 @@ fn unexpected(response: Response) -> ClientError {
         },
         Response::Challenge { .. } => ClientError::Unexpected("challenge response".to_string()),
         Response::Token { .. } => ClientError::Unexpected("token response".to_string()),
+        Response::Compressed { .. } => ClientError::Unexpected("compressed response".to_string()),
     }
 }
 
