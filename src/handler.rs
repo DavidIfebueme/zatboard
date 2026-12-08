@@ -373,7 +373,7 @@ impl Handler {
         now: i64,
     ) -> Result<(), HandlerError> {
         let pages = build_pages(id, response)?;
-        self.store.queue_response(user.id, id, &pages, now)?;
+        self.store.queue_response(user.id, id, &pages, now, true)?;
         Ok(())
     }
 
