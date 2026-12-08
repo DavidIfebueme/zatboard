@@ -931,20 +931,6 @@ impl Store {
         Ok(updated == 1)
     }
 
-    pub fn mark_sent_many(&self, ids: &[i64], txid: &str) -> Result<(), StoreError> {
-        if ids.is_empty() {
-            return Ok(());
-        }
-        let mut connection = self.lock()?;
-        let transaction = connection
-            .transaction()
-            .map_err(|error| StoreError::Write(error.to_string()))?;
-        mark_sent_in(&transaction, ids, txid)?;
-        transaction
-            .commit()
-            .map_err(|error| StoreError::Write(error.to_string()))
-    }
-
     pub fn record_sent_batch(
         &self,
         ids: &[i64],
@@ -962,13 +948,14 @@ impl Store {
             mark_sent_in(&transaction, ids, first)?;
         }
         for (index, txid) in txids.iter().enumerate() {
-            let attributed = if index == 0 { i64::from(pages) } else { 0 };
+            let attributed_pages = if index == 0 { i64::from(pages) } else { 0 };
+            let attributed_fee = if index == 0 { fee_est_zat } else { 0 };
             transaction
                 .execute(
                     "INSERT OR IGNORE INTO spends
                          (txid, created_at, pages, fee_est_zat, fee_actual_zat, reason)
                      VALUES (?1, ?2, ?3, ?4, NULL, ?5)",
-                    params![txid, now, attributed, fee_est_zat, reason],
+                    params![txid, now, attributed_pages, attributed_fee, reason],
                 )
                 .map_err(|error| StoreError::Write(error.to_string()))?;
         }
@@ -2264,7 +2251,9 @@ mod tests {
         let queued = store.queued_outbox_batch(16).unwrap();
         assert_eq!(queued.len(), 2);
         let ids: Vec<i64> = queued.iter().map(|page| page.id).collect();
-        store.mark_sent_many(&ids, "tx-batch").unwrap();
+        store
+            .record_sent_batch(&ids, &["tx-batch".to_string()], 0, 2, "outbox", 10)
+            .unwrap();
         assert!(store.queued_outbox().unwrap().is_empty());
         assert_eq!(store.pending_outbox().unwrap(), 0);
         let txid: String = store
@@ -2361,6 +2350,8 @@ mod tests {
         assert_eq!(spends.len(), 2);
         assert_eq!(spends[0].pages, 2);
         assert_eq!(spends[1].pages, 0);
+        assert_eq!(spends[0].fee_est_zat, 20_000);
+        assert_eq!(spends[1].fee_est_zat, 0);
         let txid: String = store
             .lock()
             .unwrap()

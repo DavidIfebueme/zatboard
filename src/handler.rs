@@ -1997,6 +1997,30 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn the_monthly_alert_fires_once_per_month() {
+        let fixture = Fixture::new(HandlerConfig {
+            max_monthly_fee_zat: 100_000,
+            ..config()
+        });
+        fixture
+            .store
+            .record_sent_batch(&[], &["seed-tx".to_string()], 60_000, 10, "outbox", now())
+            .unwrap();
+        board(&fixture);
+        let (_, token) = session(&fixture, ALICE, "alice");
+
+        deliver(&fixture, token, [99; 16], Command::Whoami).await;
+        let first = fixture.handler.flush_outbox().await.unwrap();
+        assert!(first.month_alert);
+        assert_eq!(first.sent, 1);
+
+        deliver(&fixture, token, [100; 16], Command::Whoami).await;
+        let second = fixture.handler.flush_outbox().await.unwrap();
+        assert!(!second.month_alert);
+        assert_eq!(second.sent, 1);
+    }
+
+    #[tokio::test]
     async fn a_direct_send_records_a_spend() {
         let fixture = Fixture::new(config());
         fixture

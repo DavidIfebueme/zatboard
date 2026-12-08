@@ -230,10 +230,9 @@ async fn poll(args: &[String]) -> Result<(), String> {
             Err(error) => eprintln!("txid={} handler error: {error}", memo.txid),
         }
     }
-    handler
-        .reconcile_fees(now_seconds())
-        .await
-        .map_err(|error| format!("fee reconciliation failed: {error}"))?;
+    if let Err(error) = handler.reconcile_fees(now_seconds()).await {
+        eprintln!("fee reconciliation failed: {error}");
+    }
     let report = handler
         .flush_outbox()
         .await

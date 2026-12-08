@@ -501,7 +501,7 @@ outbox_batch_size=16
 
 `outbox_batch_size` sets how many reply pages one transaction carries. The default is 16. Set it to 1 to disable batching.
 
-`max_monthly_fee_zat` caps the fees the coordinator records in a UTC month. The default is 0, which disables the ceiling. When a batch would push the month past the cap, `poll` stops with `monthly fee ceiling reached` and leaves the pages queued. At 80 percent of the cap the coordinator prints one alert per month. Raise the cap or top up the wallet to clear a block. A config file written by this version does not load in a 0.3.0 binary, because the parser rejects unknown keys.
+`max_monthly_fee_zat` caps the fees the coordinator records in a UTC month. The default is 0, which disables the ceiling. When a batch would push the month past the cap, `poll` stops with `monthly fee ceiling reached` and leaves the pages queued. At 80 percent of the cap the coordinator prints one alert per month. Raise the cap or top up the wallet to clear a block. Set the cap above one batch estimate. A 16-page batch estimates about 95,000 zats, so a lower cap blocks every flush. The alert is evaluated on outbox flushes, not on direct challenge or error sends. A config file written by this version does not load in a 0.3.0 binary, because the parser rejects unknown keys.
 
 A relative `data_dir` resolves against the directory that holds the config file. Use an absolute path for a service.
 
@@ -509,7 +509,7 @@ A relative `data_dir` resolves against the directory that holds the config file.
 
 ### Fee breakdown
 
-Every broadcast is one `spends` row. `fee_actual_zat` is filled from the wallet on the next `poll` once the transaction is visible, and `fee_est_zat` stands in until then. A page fee is an attribution, not a charge to the recipient.
+Every broadcast is one `spends` row. `fee_actual_zat` is filled from the wallet on the next `poll` once the transaction is visible, and `fee_est_zat` stands in until then. A page fee is an attribution, not a charge to the recipient. When zingolib splits a batch into more than one transaction, each txid gets a row and the pages and estimate sit on the first row, so the pre-reconciliation total is not doubled.
 
 ```sh
 sqlite3 /var/lib/zatboard/zatboard.db <<'SQL'
